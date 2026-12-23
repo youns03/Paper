@@ -46,7 +46,7 @@ jobs:
       # package, which makes sdkmanager fail; pass explicit packages instead.
       - uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools platforms;android-37 build-tools;37.0.0"
+          packages: "platform-tools platforms;android-37.0 build-tools;37.0.0"
       - name: Run Android unit tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
       - name: Assemble debug APK
