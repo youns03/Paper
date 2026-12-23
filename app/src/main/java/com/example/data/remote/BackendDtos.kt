@@ -39,7 +39,7 @@ data class BackendDocument(
 data class BackendJob(
     val id: String = "",
     @Json(name = "document_id") val documentId: String = "",
-    /** queued | running | completed | completed_with_errors | failed */
+    /** queued | running | completed | completed_with_errors | failed | cancelled */
     val status: String = "",
     val progress: Float = 0f,
     val stage: String = "",
@@ -49,7 +49,8 @@ data class BackendJob(
     @Json(name = "updated_at") val updatedAt: String = ""
 ) {
     val isTerminal: Boolean
-        get() = status == "completed" || status == "completed_with_errors" || status == "failed"
+        get() = status == "completed" || status == "completed_with_errors" ||
+            status == "failed" || status == "cancelled"
 
     val isFailed: Boolean
         get() = status == "failed"

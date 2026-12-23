@@ -74,6 +74,39 @@ def test_structure_requires_completed_analysis(tmp_path: Path) -> None:
     assert response.status_code == 409
 
 
+def test_versioned_contract_and_cancelled_job(tmp_path: Path) -> None:
+    source = tmp_path / "versioned.pdf"
+    make_digital_pdf(source, "Versioned API contract verification.")
+    app = create_app(tmp_path / "server-data")
+    client = TestClient(app)
+    assert client.get("/ready").json() == {"status": "ready", "database": "ok"}
+
+    with source.open("rb") as pdf:
+        response = client.post(
+            "/v1/documents", files={"file": ("versioned.pdf", pdf, "application/pdf")}
+        )
+    assert response.status_code == 201, response.text
+    document = response.json()
+    analyzed = client.post(f"/v1/documents/{document['id']}/analysis-jobs")
+    assert analyzed.status_code == 202, analyzed.text
+    job_id = analyzed.json()["id"]
+    job = client.get(f"/v1/jobs/{job_id}")
+    assert job.status_code == 200
+    assert job.json()["status"] == "completed"
+    structure = client.get(f"/v1/documents/{document['id']}/structure")
+    assert structure.status_code == 200
+    assert structure.json()["schema_version"] == "1.0"
+
+    # A second job can be cancelled before a worker starts it.
+    store = app.state.store
+    job_id = store.create_job(document["id"])
+
+    cancelled = client.post(f"/v1/jobs/{job_id}/cancel")
+    assert cancelled.status_code == 202, cancelled.text
+    assert cancelled.json()["status"] == "cancelled"
+    assert client.post(f"/v1/jobs/{job_id}/cancel").status_code == 409
+
+
 def test_delete_document_removes_record_and_stored_file(tmp_path: Path) -> None:
     source = tmp_path / "sample.pdf"
     make_digital_pdf(source, "A short but real test paragraph.")

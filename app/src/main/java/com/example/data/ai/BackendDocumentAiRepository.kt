@@ -124,18 +124,23 @@ class BackendDocumentAiRepository(
         onProgress(BackendOcrProgress(job.stage, job.progress.coerceIn(0f, 1f)))
 
         var polls = 0
-        while (!job.isTerminal) {
-            currentCoroutineContext().ensureActive()
-            if (polls >= maxPolls) {
-                throw BackendApiException(
-                    httpCode = null,
-                    message = "انتهت مهلة انتظار اكتمال التحليل على الخادم. أعد المحاولة لاحقاً."
-                )
+        try {
+            while (!job.isTerminal) {
+                currentCoroutineContext().ensureActive()
+                if (polls >= maxPolls) {
+                    throw BackendApiException(
+                        httpCode = null,
+                        message = "انتهت مهلة انتظار اكتمال التحليل على الخادم. أعد المحاولة لاحقاً."
+                    )
+                }
+                delay(pollIntervalMs)
+                polls++
+                job = callApi("متابعة تقدّم التحليل على الخادم") { api.getJob(job.id) }
+                onProgress(BackendOcrProgress(job.stage, job.progress.coerceIn(0f, 1f)))
             }
-            delay(pollIntervalMs)
-            polls++
-            job = callApi("متابعة تقدّم التحليل على الخادم") { api.getJob(job.id) }
-            onProgress(BackendOcrProgress(job.stage, job.progress.coerceIn(0f, 1f)))
+        } catch (cancelled: CancellationException) {
+            runCatching { api.cancelJob(job.id) }
+            throw cancelled
         }
 
         if (job.isFailed) {
@@ -144,6 +149,9 @@ class BackendDocumentAiRepository(
                 message = job.error?.takeIf { it.isNotBlank() }
                     ?: "فشل تحليل المستند على الخادم دون تفاصيل إضافية."
             )
+        }
+        if (job.status == "cancelled") {
+            throw BackendApiException(null, "أُلغيت معالجة المستند بناءً على طلب المستخدم.")
         }
 
         val structure = job.result

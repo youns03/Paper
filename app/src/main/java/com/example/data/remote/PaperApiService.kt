@@ -33,30 +33,33 @@ interface PaperApiService {
     suspend fun health(): BackendHealth
 
     @Multipart
-    @POST("documents")
+    @POST("v1/documents")
     suspend fun uploadDocument(
         @Part file: MultipartBody.Part
     ): BackendDocument
 
-    @POST("documents/{documentId}/analyze")
+    @POST("v1/documents/{documentId}/analysis-jobs")
     suspend fun analyzeDocument(
         @Path("documentId") documentId: String,
         @Query("languages") languages: String = "ara,fra,eng"
     ): BackendJob
 
-    @GET("jobs/{jobId}")
+    @GET("v1/jobs/{jobId}")
     suspend fun getJob(@Path("jobId") jobId: String): BackendJob
 
-    @POST("jobs/{jobId}/retry")
+    @POST("v1/jobs/{jobId}/retry")
     suspend fun retryJob(
         @Path("jobId") jobId: String,
         @Query("languages") languages: String = "ara,fra,eng"
     ): BackendJob
 
-    @GET("documents/{documentId}/structure")
+    @GET("v1/documents/{documentId}/structure")
     suspend fun getStructure(
         @Path("documentId") documentId: String
     ): BackendStructure
+
+    @POST("v1/jobs/{jobId}/cancel")
+    suspend fun cancelJob(@Path("jobId") jobId: String): BackendJob
 }
 
 /** Unchecked exception carrying a user-readable backend/local failure message. */

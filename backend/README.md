@@ -30,13 +30,16 @@ docker run --rm -p 8000:8000 -v "$PWD/data:/var/lib/paper" paper-document-api
 
 - `GET /health` — liveness probe; returns `{"status": "ok", "service": "paper-document-api"}`.
 - `POST /documents` — multipart file upload (`file` field); validates the real file signature/content (PDF/PNG/JPEG/TIFF), size limit defaults to 50 MiB (`PAPER_MAX_UPLOAD_BYTES`), page limit defaults to 500 (`PAPER_MAX_PAGES`). Returns `201` with the public document record.
-- `POST /documents/{id}/analyze?languages=ara,fra,eng` — starts page-by-page analysis (`202`) and returns a job. Re-calling while a job is queued/running/completed returns the existing job instead of duplicating work.
-- `GET /jobs/{id}` — polls status (`queued|running|completed|completed_with_errors|failed`), progress `0..1`, current stage, error, and the final structure result when finished.
+- `GET /ready` — checks the local persistence dependency.
+- `POST /v1/documents` — versioned form of upload; legacy routes remain available during migration.
+- `POST /v1/documents/{id}/analysis-jobs?languages=ara,fra,eng` — starts page-by-page analysis (`202`) and returns a job. Re-calling while a job is queued/running/completed returns the existing job instead of duplicating work.
+- `GET /v1/jobs/{id}` — polls status (`queued|running|completed|completed_with_errors|failed|cancelled`), progress `0..1`, current stage, error, and the final structure result when finished.
+- `POST /v1/jobs/{id}/cancel` — marks a queued/running job cancelled; the current process checks this flag between pages.
 - `POST /jobs/{id}/retry` — reruns a failed job (`202`); returns `409` for jobs that are not failed.
 - `GET /documents/{id}/structure` — gets the versioned JSON structure (`schema_version: "1.0"`); returns `409` until analysis has produced a structure.
 - `DELETE /documents/{id}` — deletes the document record, its jobs, and the stored file (`204`).
 
-Interactive API docs are available at `/docs` while the service is running.
+Interactive API docs are available at `/docs` while the service is running. New Android clients use `/v1`; unversioned routes are compatibility aliases.
 
 ### Structure contract (v1.0)
 
@@ -89,7 +92,7 @@ Interactive API docs are available at `/docs` while the service is running.
 pytest -q
 ```
 
-The tests cover digital PDF text extraction, real-content validation, the structure readiness contract, document deletion (record + stored file), and an English image OCR smoke test (skipped when the Tesseract executable is unavailable). Representative Arabic/French OCR accuracy fixtures and Android-to-API integration tests are still pending.
+The tests cover digital PDF text extraction, real-content validation, the structure readiness contract, versioned upload, cancellation state, document deletion (record + stored file), and an English image OCR smoke test (skipped when the Tesseract executable is unavailable). Representative Arabic/French OCR accuracy fixtures and Android-to-API integration tests are still pending.
 
 ## Licenses
 
@@ -100,4 +103,4 @@ The tests cover digital PDF text extraction, real-content validation, the struct
 
 ## Operational limits
 
-This service stores files in a local directory and job/document metadata in SQLite. FastAPI background tasks are process-local; they are not a durable distributed queue. Do not expose it to the public internet as-is. Authentication, TLS termination, retention/deletion policy beyond the explicit `DELETE` endpoint, rate limiting, durable job recovery, and deployment monitoring are required before production use.
+This service stores files in a local directory and job/document metadata in SQLite. FastAPI background tasks are process-local; they are not a durable distributed queue. Cancellation is cooperative and is checked between pages, so an in-flight OCR call can finish after a cancel request. Retry currently reruns the document and does not yet use page-level checkpoints. Do not expose it to the public internet as-is. Authentication, TLS termination, retention/deletion policy beyond the explicit `DELETE` endpoint, rate limiting, durable job recovery, and deployment monitoring are required before production use.

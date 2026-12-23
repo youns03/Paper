@@ -153,6 +153,20 @@ class Store:
             ).fetchone()
         return self.get_job(row["id"]) if row else None
 
+    def cancel_job(self, job_id: str) -> bool:
+        with self.connect() as db:
+            result = db.execute(
+                "UPDATE jobs SET status = 'cancelled', stage = 'cancelled', updated_at = ? "
+                "WHERE id = ? AND status IN ('queued', 'running')",
+                (utc_now(), job_id),
+            )
+        return result.rowcount == 1
+
+    def is_job_cancelled(self, job_id: str) -> bool:
+        with self.connect() as db:
+            row = db.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return bool(row and row["status"] == "cancelled")
+
     def delete_document(self, document_id: str) -> dict[str, Any] | None:
         document = self.get_document(document_id)
         if document is None:
@@ -287,6 +301,9 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
             if pdf.is_encrypted:
                 raise ValueError("Password-protected PDFs are not supported in this milestone.")
             for index, page in enumerate(pdf):
+                if store.is_job_cancelled(job_id):
+                    pdf.close()
+                    return
                 try:
                     width, height = float(page.rect.width), float(page.rect.height)
                     text_blocks = text_blocks_from_pdf_page(page, index, width, height, requested_languages)
@@ -328,6 +345,8 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                 )
             pdf.close()
         else:
+            if store.is_job_cancelled(job_id):
+                return
             with Image.open(path) as image:
                 image.load()
                 width, height = image.size
@@ -352,6 +371,8 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
             "page_count": len(pages),
             "pages": pages,
         }
+        if store.is_job_cancelled(job_id):
+            return
         store.save_structure(document_id, structure)
         page_errors = [page["error"] for page in pages if page["error"]]
         if len(page_errors) == len(pages):
@@ -389,10 +410,20 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def health() -> dict[str, str]:
         return {"status": "ok", "service": "paper-document-api"}
 
+    @app.get("/ready")
+    def ready() -> dict[str, str]:
+        try:
+            with app.state.store.connect() as db:
+                db.execute("SELECT 1").fetchone()
+        except sqlite3.Error as exc:
+            raise HTTPException(status_code=503, detail="Database is not ready.") from exc
+        return {"status": "ready", "database": "ok"}
+
     @app.post("/documents", status_code=201)
     async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
         document_id = str(uuid.uuid4())
         temp_path = app.state.store.upload_dir / f"{document_id}.upload"
+        final_path: Path | None = None
         size = 0
         try:
             with temp_path.open("wb") as target:
@@ -450,9 +481,13 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             return public_document(record)
         except HTTPException:
             temp_path.unlink(missing_ok=True)
+            if final_path is not None:
+                final_path.unlink(missing_ok=True)
             raise
         except Exception as exc:
             temp_path.unlink(missing_ok=True)
+            if final_path is not None:
+                final_path.unlink(missing_ok=True)
             raise HTTPException(status_code=500, detail="Could not safely store the uploaded document.") from exc
         finally:
             await file.close()
@@ -498,6 +533,16 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         background.add_task(analyze_document, app.state.store, job["document_id"], job_id, requested)
         return app.state.store.get_job(job_id) or job
 
+    @app.post("/jobs/{job_id}/cancel", status_code=202)
+    def cancel_job(job_id: str) -> dict[str, Any]:
+        job = app.state.store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        if job["status"] not in {"queued", "running"}:
+            raise HTTPException(status_code=409, detail="Only queued or running jobs can be cancelled.")
+        app.state.store.cancel_job(job_id)
+        return app.state.store.get_job(job_id) or job
+
     @app.get("/documents/{document_id}/structure")
     def get_structure(document_id: str) -> dict[str, Any]:
         document = app.state.store.get_document(document_id)
@@ -514,6 +559,21 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Document not found.")
         Path(document["path"]).unlink(missing_ok=True)
         return Response(status_code=204)
+
+    # Versioned aliases are the supported contract for new clients. Legacy routes
+    # remain available so existing builds do not break during migration.
+    versioned_routes = [
+        ("/v1/documents", upload_document, ["POST"], 201),
+        ("/v1/documents/{document_id}", get_document, ["GET"], 200),
+        ("/v1/documents/{document_id}/analysis-jobs", analyze, ["POST"], 202),
+        ("/v1/jobs/{job_id}", get_job, ["GET"], 200),
+        ("/v1/jobs/{job_id}/retry", retry_job, ["POST"], 202),
+        ("/v1/jobs/{job_id}/cancel", cancel_job, ["POST"], 202),
+        ("/v1/documents/{document_id}/structure", get_structure, ["GET"], 200),
+        ("/v1/documents/{document_id}", delete_document, ["DELETE"], 204),
+    ]
+    for path, endpoint, methods, status_code in versioned_routes:
+        app.add_api_route(path, endpoint, methods=methods, status_code=status_code)
 
     return app
 
