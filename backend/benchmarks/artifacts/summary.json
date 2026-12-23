@@ -1,0 +1,29 @@
+{
+  "ara+fra+eng_psm6": {
+    "cases": 8,
+    "mean_cer": 0.25653,
+    "mean_cer_without_diacritics": 0.258278,
+    "mean_wer": 0.320139,
+    "exact_rate": 0.375,
+    "mean_confidence": 0.768331,
+    "mean_elapsed_ms": 399.76
+  },
+  "ara_psm3": {
+    "cases": 8,
+    "mean_cer": 0.183027,
+    "mean_cer_without_diacritics": 0.164037,
+    "mean_wer": 0.315675,
+    "exact_rate": 0.375,
+    "mean_confidence": 0.736943,
+    "mean_elapsed_ms": 172.92
+  },
+  "ara_psm6": {
+    "cases": 8,
+    "mean_cer": 0.183027,
+    "mean_cer_without_diacritics": 0.164037,
+    "mean_wer": 0.315675,
+    "exact_rate": 0.375,
+    "mean_confidence": 0.736943,
+    "mean_elapsed_ms": 168.58
+  }
+}
