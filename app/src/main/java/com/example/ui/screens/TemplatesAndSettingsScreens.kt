@@ -26,19 +26,29 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.core.i18n.AppStrings
 import com.example.core.prefs.UserPrefs
+import com.example.core.prefs.normalizeBackendBaseUrl
 import com.example.domain.model.AppLanguage
 import com.example.domain.model.ReconstructionMode
 import com.example.domain.model.TemplateCatalog
 import com.example.domain.model.TemplateId
 import com.example.domain.model.ThemePreference
 import com.example.ui.components.AiPlaceholderNoticeBanner
+import kotlinx.coroutines.launch
 
 @Composable
 fun TemplatesGalleryScreen(
@@ -142,6 +152,8 @@ fun SettingsScreen(
     onLanguageChange: (AppLanguage) -> Unit,
     onThemeChange: (ThemePreference) -> Unit,
     onDefaultModeChange: (ReconstructionMode) -> Unit,
+    onBackendBaseUrlChange: suspend (String) -> Boolean = { false },
+    onTestBackendConnection: suspend () -> Boolean = { false },
     modifier: Modifier = Modifier
 ) {
     val auditRows = listOf(
@@ -152,7 +164,8 @@ fun SettingsScreen(
         TechAuditRow("Room & DataStore", "Local projects, versions & prefs", "Apache-2.0", "مجاني"),
         TechAuditRow("Moshi", "Structured document JSON model", "Apache-2.0", "مجاني"),
         TechAuditRow("IBM Plex / Cairo / Amiri Fonts", "Bundled Arabic & Latin typography", "SIL OFL 1.1", "مجاني"),
-        TechAuditRow("FastAPI document backend", "Prototype REST API; not connected to Android yet", "Independent of Firebase; review component licenses", "Self-hosted")
+        TechAuditRow("Retrofit + OkHttp", "Android client for Paper backend", "Apache-2.0", "مجاني"),
+        TechAuditRow("FastAPI document backend", "PDF text extraction + Tesseract OCR (ara/fra/eng)", "MIT (FastAPI); Tesseract Apache-2.0", "Self-hosted")
     )
 
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -167,6 +180,14 @@ fun SettingsScreen(
 
             if (!isLiveAiConnected) {
                 item { AiPlaceholderNoticeBanner(strings) }
+            }
+
+            item {
+                BackendSettingsCard(
+                    currentBaseUrl = prefs.backendBaseUrl,
+                    onSave = onBackendBaseUrlChange,
+                    onTest = onTestBackendConnection
+                )
             }
 
             item {
@@ -266,6 +287,105 @@ fun SettingsScreen(
             }
 
             item { Spacer(Modifier.height(80.dp)) }
+        }
+    }
+}
+
+/**
+ * Backend base-URL editor with live validation and a real `/health` probe.
+ * HTTPS is required for public hosts; plain HTTP is accepted only for
+ * local development hosts (emulator / localhost / private LAN).
+ */
+@Composable
+private fun BackendSettingsCard(
+    currentBaseUrl: String,
+    onSave: suspend (String) -> Boolean,
+    onTest: suspend () -> Boolean
+) {
+    val scope = rememberCoroutineScope()
+    var text by remember(currentBaseUrl) { mutableStateOf(currentBaseUrl) }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var isTesting by remember { mutableStateOf(false) }
+    val normalized = normalizeBackendBaseUrl(text)
+    val isValid = normalized != null
+    val isDirty = normalized != null && normalized != normalizeBackendBaseUrl(currentBaseUrl)
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                text = "خادم معالجة المستندات (Backend)",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(
+                text = "عنوان خدمة Paper FastAPI المستخدمة في استخراج النص وOCR. " +
+                    "للمحاكي: http://10.0.2.2:8000 — وللإنتاج استخدم رابط https.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it; statusMessage = null },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Backend base URL") },
+                singleLine = true,
+                isError = text.isNotBlank() && !isValid,
+                supportingText = {
+                    Text(
+                        when {
+                            text.isBlank() -> "أدخل عنوان الخادم"
+                            !isValid -> "عنوان غير صالح: استخدم https للعناوين العامة، أو عنواناً محلياً للتطوير"
+                            else -> normalized ?: ""
+                        }
+                    )
+                }
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            val saved = onSave(text)
+                            statusMessage = if (saved) {
+                                "تم حفظ عنوان الخادم بنجاح."
+                            } else {
+                                "تعذّر حفظ العنوان: تحقق من الصيغة (https أو عنوان محلي)."
+                            }
+                        }
+                    },
+                    enabled = isValid && isDirty
+                ) {
+                    Text("حفظ الخادم")
+                }
+                OutlinedButton(
+                    onClick = {
+                        isTesting = true
+                        scope.launch {
+                            val ok = runCatching { onTest() }.getOrDefault(false)
+                            isTesting = false
+                            statusMessage = if (ok) {
+                                "الاتصال بالخادم ناجح (GET /health)."
+                            } else {
+                                "تعذّر الاتصال بالخادم. تحقق من العنوان ومن تشغيل الخدمة."
+                            }
+                        }
+                    },
+                    enabled = !isTesting
+                ) {
+                    Text(if (isTesting) "جارٍ الاختبار…" else "اختبار الاتصال")
+                }
+            }
+            if (statusMessage != null) {
+                Text(
+                    text = statusMessage ?: "",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
         }
     }
 }

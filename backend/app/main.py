@@ -11,7 +11,7 @@ from typing import Any, Iterator
 
 import fitz
 import pytesseract
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Response, UploadFile
 from PIL import Image, ImageFile
 
 MAX_UPLOAD_BYTES = int(os.getenv("PAPER_MAX_UPLOAD_BYTES", 50 * 1024 * 1024))
@@ -152,6 +152,15 @@ class Store:
                 (document_id,),
             ).fetchone()
         return self.get_job(row["id"]) if row else None
+
+    def delete_document(self, document_id: str) -> dict[str, Any] | None:
+        document = self.get_document(document_id)
+        if document is None:
+            return None
+        with self.connect() as db:
+            db.execute("DELETE FROM jobs WHERE document_id = ?", (document_id,))
+            db.execute("DELETE FROM documents WHERE id = ?", (document_id,))
+        return document
 
 
 def detect_language(text: str, requested: list[str]) -> str:
@@ -497,6 +506,14 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         if not document["structure_json"]:
             raise HTTPException(status_code=409, detail="Document has not been analyzed yet.")
         return json.loads(document["structure_json"])
+
+    @app.delete("/documents/{document_id}", status_code=204)
+    def delete_document(document_id: str) -> Response:
+        document = app.state.store.delete_document(document_id)
+        if document is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        Path(document["path"]).unlink(missing_ok=True)
+        return Response(status_code=204)
 
     return app
 

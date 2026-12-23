@@ -6,7 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.prefs.UserPreferencesRepository
 import com.example.core.prefs.UserPrefs
-import com.example.data.ai.UnconfiguredDocumentAiRepository
+import com.example.data.ai.BackendDocumentAiRepository
 import com.example.data.local.AppDatabase
 import com.example.data.pdf.PdfInspectionResult
 import com.example.data.quality.QualityEngine
@@ -64,7 +64,11 @@ data class PendingImport(
 class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     private val prefsRepo = UserPreferencesRepository(application)
     private val db = AppDatabase.getInstance(application)
-    private val aiRepo = UnconfiguredDocumentAiRepository()
+    @Volatile
+    private var currentBackendBaseUrl: String = com.example.core.prefs.DEFAULT_BACKEND_BASE_URL
+    private val aiRepo = BackendDocumentAiRepository(
+        baseUrlProvider = { currentBackendBaseUrl }
+    )
     private val repo = ProjectRepository(application, db.projectDao(), aiRepo)
 
     val isLiveAiConnected: Boolean get() = aiRepo.isLiveAiConnected
@@ -75,6 +79,14 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         SharingStarted.WhileSubscribed(5000),
         UserPrefs()
     )
+
+    init {
+        viewModelScope.launch {
+            prefsRepo.prefsFlow.collect { prefs ->
+                currentBackendBaseUrl = prefs.backendBaseUrl
+            }
+        }
+    }
 
     val projects: StateFlow<List<ProjectSummary>> = repo.projectSummaries.stateIn(
         viewModelScope,
@@ -170,6 +182,27 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setDefaultTemplate(templateId: TemplateId) {
         viewModelScope.launch { prefsRepo.setDefaultTemplate(templateId) }
+    }
+
+    /**
+     * Saves a validated backend base URL.
+     * @return true when the URL passed validation and was stored.
+     */
+    suspend fun setBackendBaseUrl(rawUrl: String): Boolean =
+        prefsRepo.setBackendBaseUrl(rawUrl)
+
+    /**
+     * Probes `GET /health` on the currently configured backend.
+     * @return true when the backend answered with status "ok".
+     */
+    suspend fun testBackendConnection(): Boolean {
+        val url = userPrefs.value.backendBaseUrl
+        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                val api = com.example.data.remote.PaperApiFactory.create(url)
+                kotlinx.coroutines.runBlocking { api.health() }.status == "ok"
+            }.getOrDefault(false)
+        }
     }
 
     fun onPdfPicked(uri: Uri) {

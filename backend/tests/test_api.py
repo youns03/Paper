@@ -74,6 +74,28 @@ def test_structure_requires_completed_analysis(tmp_path: Path) -> None:
     assert response.status_code == 409
 
 
+def test_delete_document_removes_record_and_stored_file(tmp_path: Path) -> None:
+    source = tmp_path / "sample.pdf"
+    make_digital_pdf(source, "A short but real test paragraph.")
+    client = TestClient(create_app(tmp_path / "server-data"))
+    with source.open("rb") as pdf:
+        document = client.post("/documents", files={"file": ("sample.pdf", pdf)}).json()
+    document_id = document["id"]
+
+    stored_files = list((tmp_path / "server-data" / "documents").glob(f"{document_id}.*"))
+    assert len(stored_files) == 1
+
+    deleted = client.delete(f"/documents/{document_id}")
+    assert deleted.status_code == 204
+    assert not stored_files[0].exists()
+
+    missing = client.get(f"/documents/{document_id}")
+    assert missing.status_code == 404
+
+    deleted_again = client.delete(f"/documents/{document_id}")
+    assert deleted_again.status_code == 404
+
+
 @pytest.mark.skipif(shutil.which("tesseract") is None, reason="Tesseract executable is not installed")
 def test_tesseract_ocr_returns_text_confidence_and_normalized_coordinates() -> None:
     image = Image.new("RGB", (1600, 300), "white")

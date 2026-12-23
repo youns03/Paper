@@ -348,7 +348,9 @@ private fun WaraqStudioApp(vm: WaraqViewModel = viewModel()) {
                                             isLiveAiConnected = vm.isLiveAiConnected,
                                             onLanguageChange = vm::setLanguage,
                                             onThemeChange = vm::setTheme,
-                                            onDefaultModeChange = vm::setDefaultMode
+                                            onDefaultModeChange = vm::setDefaultMode,
+                                            onBackendBaseUrlChange = { url -> vm.setBackendBaseUrl(url) },
+                                            onTestBackendConnection = { vm.testBackendConnection() }
                                         )
 
                                         else -> Unit
