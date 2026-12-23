@@ -42,9 +42,13 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: gradle
-      - uses: android-actions/setup-android@v3
+      # GitHub ubuntu-latest runners already ship the Android SDK and
+      # sdkmanager; android-actions/setup-android@v3 is avoided because it
+      # tries to install the removed legacy 'tools' package and fails.
       - name: Install Android SDK packages
-        run: sdkmanager "platforms;android-37" "build-tools;37.0.0"
+        run: |
+          echo "y" | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-37" "build-tools;37.0.0"
       - name: Run Android unit tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
       - name: Assemble debug APK
