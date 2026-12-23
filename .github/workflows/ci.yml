@@ -48,7 +48,15 @@ jobs:
         with:
           packages: "platform-tools platforms;android-37.0 build-tools;37.0.0"
       - name: Run Android unit tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace
+        run: |
+          # Maven Central intermittently returns HTTP 429 for this large
+          # Robolectric artifact; retry a few times before failing the job.
+          for attempt in 1 2 3; do
+            ./gradlew :app:testDebugUnitTest --stacktrace && break
+            if [ "$attempt" = "3" ]; then exit 1; fi
+            echo "Gradle attempt $attempt failed; retrying in 20s..."
+            sleep 20
+          done
       # The debug build type references ${rootDir}/debug.keystore, which is
       # gitignored and absent on CI runners; generate a throwaway one.
       - name: Generate debug keystore
@@ -57,4 +65,10 @@ jobs:
             -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android \
             -dname "CN=Android Debug,O=Android,C=US"
       - name: Assemble debug APK
-        run: ./gradlew :app:assembleDebug --stacktrace
+        run: |
+          for attempt in 1 2 3; do
+            ./gradlew :app:assembleDebug --stacktrace && break
+            if [ "$attempt" = "3" ]; then exit 1; fi
+            echo "Gradle attempt $attempt failed; retrying in 20s..."
+            sleep 20
+          done
