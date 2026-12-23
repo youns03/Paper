@@ -6,7 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.prefs.UserPreferencesRepository
 import com.example.core.prefs.UserPrefs
-import com.example.data.ai.LocalPlaceholderAiRepository
+import com.example.data.ai.UnconfiguredDocumentAiRepository
 import com.example.data.local.AppDatabase
 import com.example.data.pdf.PdfInspectionResult
 import com.example.data.quality.QualityEngine
@@ -64,7 +64,7 @@ data class PendingImport(
 class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     private val prefsRepo = UserPreferencesRepository(application)
     private val db = AppDatabase.getInstance(application)
-    private val aiRepo = LocalPlaceholderAiRepository()
+    private val aiRepo = UnconfiguredDocumentAiRepository()
     private val repo = ProjectRepository(application, db.projectDao(), aiRepo)
 
     val isLiveAiConnected: Boolean get() = aiRepo.isLiveAiConnected
@@ -551,6 +551,10 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         formality: Float,
         protectedTermsCsv: String
     ) {
+        if (!isLiveAiConnected) {
+            _bannerMessage.value = aiRepo.statusNotice
+            return
+        }
         viewModelScope.launch {
             _isRewriting.value = true
             _rewriteResult.value = null

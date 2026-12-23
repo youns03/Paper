@@ -278,65 +278,84 @@ class ProjectRepository(
         // Stage 4: OCR & Layout Extraction (via DocumentAiRepository interface)
         if (startIndex <= 3) {
             val t0 = System.currentTimeMillis()
-            updateStage(StageId.OCR_LAYOUT, StageStatus.RUNNING, 0.2f, "تشغيل محرك استخراج البنية (${if (aiRepository.isLiveAiConnected) "Gemini" else "معاينة محلية"})...")
-            val analyzedPages = doc.pages.mapIndexed { idx, page ->
-                val blocks = aiRepository.extractStructuredBlocks(
-                    pageIndex = page.pageIndex,
-                    pageType = page.pageType,
-                    selectedLanguages = doc.metadata.detectedLanguages,
-                    isBuiltInSample = isBuiltInSample,
-                    sourceFileName = doc.metadata.sourceFileName
+            if (!aiRepository.isLiveAiConnected) {
+                doc = doc.copy(
+                    pages = doc.pages.map { it.copy(blocks = emptyList(), averageConfidence = 0f) },
+                    isPlaceholderAiUsed = false
                 )
                 updateStage(
                     StageId.OCR_LAYOUT,
-                    StageStatus.RUNNING,
-                    (idx + 1f) / doc.pages.size.coerceAtLeast(1),
-                    "تحليل عناصر الصفحة ${idx + 1}"
+                    StageStatus.SKIPPED,
+                    1f,
+                    "لم يُشغّل OCR: مزود الاستخراج غير موصول، ولم تُنشأ نتائج تجريبية.",
+                    System.currentTimeMillis() - t0
                 )
-                page.copy(
-                    blocks = blocks,
-                    averageConfidence = if (blocks.isEmpty()) 0f else blocks.map { it.confidence }.average().toFloat()
+            } else {
+                updateStage(StageId.OCR_LAYOUT, StageStatus.RUNNING, 0.2f, "تشغيل مزود استخراج المستند...")
+                val analyzedPages = doc.pages.mapIndexed { idx, page ->
+                    val blocks = aiRepository.extractStructuredBlocks(
+                        pageIndex = page.pageIndex,
+                        pageType = page.pageType,
+                        selectedLanguages = doc.metadata.detectedLanguages,
+                        isBuiltInSample = isBuiltInSample,
+                        sourceFileName = doc.metadata.sourceFileName
+                    )
+                    updateStage(
+                        StageId.OCR_LAYOUT,
+                        StageStatus.RUNNING,
+                        (idx + 1f) / doc.pages.size.coerceAtLeast(1),
+                        "تحليل عناصر الصفحة ${idx + 1}"
+                    )
+                    page.copy(
+                        blocks = blocks,
+                        averageConfidence = if (blocks.isEmpty()) 0f else blocks.map { it.confidence }.average().toFloat()
+                    )
+                }
+                doc = doc.copy(pages = analyzedPages, isPlaceholderAiUsed = false)
+                updateStage(
+                    StageId.OCR_LAYOUT,
+                    StageStatus.COMPLETED,
+                    1f,
+                    "اكتمل استخراج المحتوى عبر المزود المتصل.",
+                    System.currentTimeMillis() - t0
                 )
             }
-            doc = doc.copy(pages = analyzedPages, isPlaceholderAiUsed = !aiRepository.isLiveAiConnected)
-            delay(180)
-            updateStage(
-                StageId.OCR_LAYOUT,
-                StageStatus.COMPLETED,
-                1f,
-                if (aiRepository.isLiveAiConnected) "اكتمل استخراج النصوص والجداول" else "محتوى معاينة محلي جاهز للتحرير (بدون Firebase)",
-                System.currentTimeMillis() - t0
-            )
         }
 
         // Stage 5: Document Reconstruction
         if (startIndex <= 4) {
             val t0 = System.currentTimeMillis()
-            updateStage(StageId.RECONSTRUCT, StageStatus.RUNNING, 0.5f, "إعادة بناء الفقرات والجداول بالقالب المختار...")
             val totalBlocks = doc.pages.sumOf { it.blocks.size }
-            delay(200)
-            updateStage(
-                StageId.RECONSTRUCT,
-                StageStatus.COMPLETED,
-                1f,
-                "تم بناء $totalBlocks عنصراً رقمياً بنمط ${doc.reconstructionMode.name}",
-                System.currentTimeMillis() - t0
-            )
+            if (totalBlocks == 0) {
+                updateStage(StageId.RECONSTRUCT, StageStatus.SKIPPED, 1f, "لم تتم إعادة البناء لعدم وجود عناصر مستخرجة.", System.currentTimeMillis() - t0)
+            } else {
+                updateStage(StageId.RECONSTRUCT, StageStatus.RUNNING, 0.5f, "تجهيز $totalBlocks عنصراً رقمياً بالقالب المختار...")
+                updateStage(
+                    StageId.RECONSTRUCT,
+                    StageStatus.COMPLETED,
+                    1f,
+                    "تم تجهيز $totalBlocks عنصراً رقمياً بنمط ${doc.reconstructionMode.name}",
+                    System.currentTimeMillis() - t0
+                )
+            }
         }
 
         // Stage 6: Quality & Sensitive Data Check
         if (startIndex <= 5) {
             val t0 = System.currentTimeMillis()
-            updateStage(StageId.QUALITY_CHECK, StageStatus.RUNNING, 0.5f, "فحص درجات الثقة وحماية الأرقام والتواريخ...")
             val issues = QualityEngine.analyzeDocument(doc)
-            delay(160)
-            updateStage(
-                StageId.QUALITY_CHECK,
-                StageStatus.COMPLETED,
-                1f,
-                if (issues.isEmpty()) "الجودة ممتازة دون تنبيهات" else "تم رصد ${issues.size} ملاحظات تستدعي المراجعة",
-                System.currentTimeMillis() - t0
-            )
+            if (doc.pages.all { it.blocks.isEmpty() }) {
+                updateStage(StageId.QUALITY_CHECK, StageStatus.SKIPPED, 1f, "لم تُراجع الجودة لعدم وجود نص مستخرج.", System.currentTimeMillis() - t0)
+            } else {
+                updateStage(StageId.QUALITY_CHECK, StageStatus.RUNNING, 0.5f, "فحص درجات الثقة وحماية الأرقام والتواريخ...")
+                updateStage(
+                    StageId.QUALITY_CHECK,
+                    StageStatus.COMPLETED,
+                    1f,
+                    if (issues.isEmpty()) "انتهى فحص الجودة دون تنبيهات." else "تم رصد ${issues.size} ملاحظات تستدعي المراجعة",
+                    System.currentTimeMillis() - t0
+                )
+            }
         }
 
         // Stage 7: Save & Prepare Editor

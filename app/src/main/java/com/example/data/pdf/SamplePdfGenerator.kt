@@ -17,8 +17,7 @@ import java.io.File
 import java.io.FileOutputStream
 
 /**
- * Generates a real bilingual Arabic/French/English 2-page PDF document on disk
- * so users can test the complete pipeline immediately without external downloads.
+ * Generates a clearly labeled synthetic layout fixture; it contains no OCR results or real metrics.
  */
 object SamplePdfGenerator {
 
@@ -33,7 +32,7 @@ object SamplePdfGenerator {
         val pageW = 595
         val pageH = 842
 
-        // Page 1: Official Bilingual Report with Headings, Paragraph, Table, and Quote
+        // Page 1: Synthetic bilingual layout fixture with headings, paragraph, table, and quote.
         val page1 = pdf.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, 1).create())
         val c1 = page1.canvas
         c1.drawColor(Color.parseColor("#FAF8F4"))
@@ -46,7 +45,7 @@ object SamplePdfGenerator {
 
         drawRtlText(
             c1,
-            "تقرير التحول الرقمي والأرشفة الذكية — 2026",
+            "نموذج اختبار تخطيط المستندات — Sample Layout Fixture",
             displayFont,
             21f,
             Color.parseColor("#0F3D3E"),
@@ -57,7 +56,7 @@ object SamplePdfGenerator {
         )
         drawRtlText(
             c1,
-            "Rapport Annuel de Transformation Numérique • مرجع: WRQ-2026-041",
+            "Document synthétique de test • لا يمثل تقريراً أو نتائج فعلية",
             arabicFont,
             11f,
             Color.parseColor("#5A6968"),
@@ -86,7 +85,7 @@ object SamplePdfGenerator {
         )
         drawRtlText(
             c1,
-            "يستعرض هذا التقرير نتائج مشروع رقمنة 14,250 وثيقة إدارية خلال الربع الأول من سنة 2026، بنسبة دقة تعرّف بلغت 94.8% للمستندات العربية والفرنسية المختلطة. ساهمت إعادة البناء الرقمي في تقليص زمن البحث داخل الأرشيف بنسبة 72% مع حفظ كامل الجداول والبيانات المالية والأرقام المرجعية.",
+            "هذا ملف اصطناعي لاختبار عرض العربية والفرنسية واتجاه النص والجداول. لا يحتوي على نتائج OCR أو قياسات أداء حقيقية، ولا يمثل معلومات إدارية أو مالية.",
             arabicFont,
             12f,
             Color.parseColor("#212B2B"),
@@ -99,7 +98,7 @@ object SamplePdfGenerator {
         // Draw Table
         drawRtlText(
             c1,
-            "2. مؤشرات الأداء المالي والتشغيلي",
+            "2. عناصر اختبار الجدول — Table Layout Fixture",
             displayFont,
             15f,
             Color.parseColor("#0F3D3E"),
@@ -111,10 +110,10 @@ object SamplePdfGenerator {
         val tableTop = 294f
         val colWidths = floatArrayOf(115f, 115f, 115f, 170f) // LTR order, RTL header visually right-to-left
         val rows = listOf(
-            listOf("التغيير", "2026", "2025", "المؤشر / Indicateur"),
-            listOf("+28%", "14,250", "11,130", "الصفحات المعالجة"),
-            listOf("+5.4%", "94.8%", "89.4%", "دقة النصوص العربية"),
-            listOf("-34%", "18,400 د.م", "27,900 د.م", "تكلفة الأرشفة")
+            listOf("الحالة", "غير متاح", "غير متاح", "العنصر / Élément"),
+            listOf("اختبار", "نص عربي", "Texte", "نص مختلط"),
+            listOf("اختبار", "جدول", "Tableau", "بنية جدول"),
+            listOf("اختبار", "OCR غير مهيأ", "Non configuré", "حالة الخدمة")
         )
         val rowH = 38f
         val borderPaint = Paint().apply {
@@ -172,7 +171,7 @@ object SamplePdfGenerator {
         // Chart graphic block
         drawRtlText(
             c1,
-            "3. توزيع جودة التحويل حسب نوع الصفحات",
+            "3. عناصر تخطيط توضيحية — لا تمثل نتائج معالجة",
             displayFont,
             14f,
             Color.parseColor("#0F3D3E"),
@@ -181,42 +180,30 @@ object SamplePdfGenerator {
             pageW - 80f,
             Layout.Alignment.ALIGN_NORMAL
         )
-        val chartBars = listOf(
-            Triple("نصوص رقمية", 0.96f, "#0F3D3E"),
-            Triple("جداول مالية", 0.89f, "#2F5E6B"),
-            Triple("مسح هاتفي", 0.81f, "#B7791F")
-        )
-        chartBars.forEachIndexed { i, (label, ratio, hex) ->
-            val by = 626f + i * 38f
+        listOf("فقرة نصية", "جدول ثنائي اللغة", "صفحة توضيحية").forEachIndexed { i, label ->
+            val by = 626f + i * 34f
             c1.drawRoundRect(
-                RectF(40f, by, 390f, by + 20f),
+                RectF(40f, by, pageW - 40f, by + 24f),
                 6f,
                 6f,
-                Paint().apply { color = Color.parseColor("#E3DDD2") }
-            )
-            val fillW = 350f * ratio
-            c1.drawRoundRect(
-                RectF(390f - fillW, by, 390f, by + 20f),
-                6f,
-                6f,
-                Paint().apply { color = Color.parseColor(hex) }
+                Paint().apply { color = Color.parseColor(if (i % 2 == 0) "#E3DDD2" else "#EEF4F3") }
             )
             drawRtlText(
                 c1,
-                "$label (${(ratio * 100).toInt()}%)",
+                label,
                 arabicFont,
                 10.5f,
                 Color.parseColor("#2A3434"),
-                402f,
+                48f,
                 by + 2f,
-                153f,
-                Layout.Alignment.ALIGN_NORMAL
+                pageW - 96f,
+                Layout.Alignment.ALIGN_CENTER
             )
         }
 
         drawRtlText(
             c1,
-            "صفحة 1 من 2 • مشروع ورق ستوديو",
+            "صفحة 1 من 2 • ملف اختبار اصطناعي",
             arabicFont,
             9.5f,
             Color.parseColor("#6D7A79"),
@@ -227,7 +214,7 @@ object SamplePdfGenerator {
         )
         pdf.finishPage(page1)
 
-        // Page 2: Mixed Arabic / French Recommendations & Action Items
+        // Page 2: Mixed Arabic / French sample instructions.
         val page2 = pdf.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, 2).create())
         val c2 = page2.canvas
         c2.drawColor(Color.parseColor("#FAF8F4"))
@@ -235,7 +222,7 @@ object SamplePdfGenerator {
 
         drawRtlText(
             c2,
-            "4. التوصيات وخطة التنفيذ — Plan d'action",
+            "4. ملاحظات استخدام النموذج — Notes de test",
             displayFont,
             18f,
             Color.parseColor("#0F3D3E"),
@@ -246,10 +233,10 @@ object SamplePdfGenerator {
         )
         drawRtlText(
             c2,
-            "• اعتماد التحسين المسبق للصور لإزالة الظلال وتوحيد الإضاءة قبل مرحلة التعرّف الضوئي.\n" +
-                "• مراجعة الخلايا ذات درجة الثقة المنخفضة في الجداول المالية والمبالغ المرجعية.\n" +
-                "• الحفاظ على النسخة الأصلية من كل ملف PDF دون تعديل، والعمل على نسخة رقمية مستقلة.\n" +
-                "• Vérifier la compatibilité des polices arabes et françaises lors de l'export PDF final.",
+            "• هذا المحتوى اصطناعي لاختبار اتصال الحروف العربية واتجاه RTL.\n" +
+                "• لا توجد أرقام ثقة أو نتائج OCR حقيقية في هذا الملف.\n" +
+                "• يمكن استخدامه لمراجعة شكل الفقرات والجداول فقط.\n" +
+                "• Ce document sert uniquement à vérifier la mise en page bilingue.",
             arabicFont,
             12.5f,
             Color.parseColor("#212B2B"),
@@ -260,7 +247,7 @@ object SamplePdfGenerator {
         )
         drawRtlText(
             c2,
-            "الجدول الزمني للتسليم — 15 مايو 2026",
+            "تاريخ المعالجة — غير متاح / Date non spécifiée",
             displayFont,
             14f,
             Color.parseColor("#B7791F"),
@@ -271,7 +258,7 @@ object SamplePdfGenerator {
         )
         drawRtlText(
             c2,
-            "Note de bas de page: جميع الأرقام والبيانات الواردة في هذا النموذج التوضيحي قابلة للتعديل وإعادة الصياغة والتصدير إلى PDF وDOCX وHTML وMarkdown.",
+            "تنبيه: هذا الملف الاصطناعي لا يعرض مخرجات OCR ولا يمثل تقريراً واقعياً. / Fichier synthétique, sans résultats OCR.",
             arabicFont,
             10.5f,
             Color.parseColor("#5A6968"),
@@ -282,7 +269,7 @@ object SamplePdfGenerator {
         )
         drawRtlText(
             c2,
-            "صفحة 2 من 2 • مشروع ورق ستوديو",
+            "صفحة 2 من 2 • ملف اختبار اصطناعي",
             arabicFont,
             9.5f,
             Color.parseColor("#6D7A79"),
@@ -295,7 +282,7 @@ object SamplePdfGenerator {
 
         FileOutputStream(file).use { pdf.writeTo(it) }
         pdf.close()
-        return PdfProcessor.inspectLocalPdf(file, "تقرير_التحول_الرقمي_2026.pdf")
+        return PdfProcessor.inspectLocalPdf(file, "نموذج_اختبار_تخطيط_اصطناعي.pdf")
     }
 
     private fun drawRtlText(

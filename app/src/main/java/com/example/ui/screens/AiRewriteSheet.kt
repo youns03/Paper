@@ -135,7 +135,7 @@ fun AiRewriteSheet(
 
             Button(
                 onClick = { onGenerate(mode, block.language, targetLang, audience, formality, protectedTerms) },
-                enabled = !isLoading,
+                enabled = !isLoading && isLiveAiConnected,
                 modifier = Modifier.fillMaxWidth().height(48.dp),
                 shape = RoundedCornerShape(14.dp)
             ) {

@@ -139,7 +139,7 @@ data class DocumentBlock(
     val text: String = "",
     val originalText: String = "",
     val language: String = "ar",
-    val confidence: Float = 0.94f,
+    val confidence: Float = 0f,
     val readingOrder: Int = 0,
     val boundingBox: BoundingBox = BoundingBox(),
     val style: BlockStyle = BlockStyle(),
@@ -162,7 +162,7 @@ data class DocumentPage(
     val enhancedImagePath: String? = null,
     val rotationAppliedDeg: Int = 0,
     val skewAngleDeg: Float = 0f,
-    val averageConfidence: Float = 0.92f,
+    val averageConfidence: Float = 0f,
     val blocks: List<DocumentBlock> = emptyList()
 )
 
@@ -214,7 +214,7 @@ data class ProjectDocument(
     val showPageNumbers: Boolean = true,
     val pages: List<DocumentPage> = emptyList(),
     val stages: List<ProcessingStageState> = defaultStages(),
-    val isPlaceholderAiUsed: Boolean = true
+    val isPlaceholderAiUsed: Boolean = false
 )
 
 fun defaultStages(): List<ProcessingStageState> = StageId.entries.map {

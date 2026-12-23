@@ -64,7 +64,9 @@ fun PipelineScreen(
     onBack: () -> Unit
 ) {
     BackHandler { onBack() }
-    val allDone = !isProcessing && document.stages.all { it.status == StageStatus.COMPLETED }
+    val allDone = !isProcessing && document.stages.all {
+        it.status == StageStatus.COMPLETED || it.status == StageStatus.SKIPPED
+    }
     val firstPage = document.pages.firstOrNull()
     val overallProgress = if (document.stages.isEmpty()) 0f
     else document.stages.map { it.progress }.average().toFloat()

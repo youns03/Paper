@@ -105,7 +105,7 @@ fun TemplatesGalleryScreen(
                                 Icon(Icons.Outlined.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
                             }
                         }
-                        // Mini table & sample paragraph preview
+                        // Visual template preview; not extracted document content.
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -113,7 +113,7 @@ fun TemplatesGalleryScreen(
                                 .padding(10.dp)
                         ) {
                             Text(
-                                text = "نموذج فقرة عربية • Exemple bilingue 2026 — 94.8%",
+                                text = "معاينة تصميم القالب • Aperçu visuel du modèle",
                                 fontFamily = tmpl.bodyFontFamily,
                                 color = tmpl.bodyTextColor,
                                 style = MaterialTheme.typography.bodySmall
@@ -152,7 +152,7 @@ fun SettingsScreen(
         TechAuditRow("Room & DataStore", "Local projects, versions & prefs", "Apache-2.0", "مجاني"),
         TechAuditRow("Moshi", "Structured document JSON model", "Apache-2.0", "مجاني"),
         TechAuditRow("IBM Plex / Cairo / Amiri Fonts", "Bundled Arabic & Latin typography", "SIL OFL 1.1", "مجاني"),
-        TechAuditRow("Firebase AI Logic (Gemini)", "Optional live OCR & AI rewriting", "Disabled by user choice", "يتطلب تفعيل")
+        TechAuditRow("FastAPI document backend", "Prototype REST API; not connected to Android yet", "Independent of Firebase; review component licenses", "Self-hosted")
     )
 
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {

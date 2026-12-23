@@ -286,7 +286,7 @@ fun EditorScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        if (!isLiveAiConnected && document.isPlaceholderAiUsed) {
+                        if (!isLiveAiConnected && document.pages.all { it.blocks.isEmpty() }) {
                             item {
                                 AiPlaceholderNoticeBanner(
                                     strings = strings,

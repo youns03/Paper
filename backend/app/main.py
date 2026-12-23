@@ -1,0 +1,504 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+import fitz
+import pytesseract
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
+from PIL import Image, ImageFile
+
+MAX_UPLOAD_BYTES = int(os.getenv("PAPER_MAX_UPLOAD_BYTES", 50 * 1024 * 1024))
+MAX_PAGES = int(os.getenv("PAPER_MAX_PAGES", "500"))
+OCR_LANGUAGES = os.getenv("PAPER_OCR_LANGUAGES", "ara+fra+eng")
+SUPPORTED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+SUPPORTED_OCR_LANGUAGES = {"ara", "fra", "eng"}
+Image.MAX_IMAGE_PIXELS = 100_000_000
+ImageFile.LOAD_TRUNCATED_IMAGES = False
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class Store:
+    """Small SQLite persistence layer for document metadata, structures, and job state."""
+
+    def __init__(self, data_dir: Path):
+        self.data_dir = data_dir
+        self.upload_dir = data_dir / "documents"
+        self.upload_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = data_dir / "paper.sqlite3"
+        with self.connect() as db:
+            db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS documents (
+                    id TEXT PRIMARY KEY,
+                    filename TEXT NOT NULL,
+                    media_type TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    page_count INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    structure_json TEXT
+                );
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY,
+                    document_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    progress REAL NOT NULL,
+                    stage TEXT NOT NULL,
+                    error TEXT,
+                    result_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(document_id) REFERENCES documents(id)
+                );
+                CREATE INDEX IF NOT EXISTS jobs_document_created
+                    ON jobs(document_id, created_at DESC);
+                """
+            )
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        db = sqlite3.connect(self.db_path, timeout=15)
+        db.row_factory = sqlite3.Row
+        try:
+            yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def add_document(self, document: dict[str, Any]) -> None:
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO documents (id, filename, media_type, path, size_bytes, page_count, created_at) "
+                "VALUES (:id, :filename, :media_type, :path, :size_bytes, :page_count, :created_at)",
+                document,
+            )
+
+    def get_document(self, document_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
+        return dict(row) if row else None
+
+    def save_structure(self, document_id: str, structure: dict[str, Any]) -> None:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE documents SET structure_json = ? WHERE id = ?",
+                (json.dumps(structure, ensure_ascii=False), document_id),
+            )
+
+    def create_job(self, document_id: str) -> str:
+        job_id = str(uuid.uuid4())
+        now = utc_now()
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO jobs (id, document_id, status, progress, stage, created_at, updated_at) "
+                "VALUES (?, ?, 'queued', 0, 'queued', ?, ?)",
+                (job_id, document_id, now, now),
+            )
+        return job_id
+
+    def update_job(
+        self,
+        job_id: str,
+        *,
+        status: str,
+        progress: float,
+        stage: str,
+        error: str | None = None,
+        result: dict[str, Any] | None = None,
+    ) -> None:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE jobs SET status = ?, progress = ?, stage = ?, error = ?, result_json = ?, updated_at = ? WHERE id = ?",
+                (
+                    status,
+                    progress,
+                    stage,
+                    error,
+                    json.dumps(result, ensure_ascii=False) if result is not None else None,
+                    utc_now(),
+                    job_id,
+                ),
+            )
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if not row:
+            return None
+        result = dict(row)
+        if result["result_json"]:
+            result["result"] = json.loads(result.pop("result_json"))
+        else:
+            result.pop("result_json", None)
+        return result
+
+    def latest_job_for_document(self, document_id: str) -> dict[str, Any] | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT id FROM jobs WHERE document_id = ? ORDER BY created_at DESC LIMIT 1",
+                (document_id,),
+            ).fetchone()
+        return self.get_job(row["id"]) if row else None
+
+
+def detect_language(text: str, requested: list[str]) -> str:
+    if any("\u0600" <= char <= "\u06ff" for char in text):
+        return "ar"
+    if any(char in "àâçéèêëîïôùûüÿœæÀÂÇÉÈÊËÎÏÔÙÛÜŸŒÆ" for char in text):
+        return "fr"
+    selected = set(requested)
+    if selected.intersection({"fra", "fr"}) and not selected.intersection({"eng", "en"}):
+        return "fr"
+    if selected.intersection({"eng", "en"}) and not selected.intersection({"fra", "fr"}):
+        return "en"
+    return "und"
+
+
+def text_blocks_from_pdf_page(page: fitz.Page, page_index: int, width: float, height: float, requested: list[str]) -> list[dict[str, Any]]:
+    blocks: list[dict[str, Any]] = []
+    raw_blocks = page.get_text("dict").get("blocks", [])
+    for raw in raw_blocks:
+        if raw.get("type") != 0:
+            continue
+        lines = raw.get("lines", [])
+        for line in lines:
+            spans = line.get("spans", [])
+            text = "".join(span.get("text", "") for span in spans).strip()
+            if not text:
+                continue
+            x0, y0, x1, y1 = line.get("bbox", raw.get("bbox", (0, 0, width, height)))
+            font_size = max((float(span.get("size", 12)) for span in spans), default=12.0)
+            blocks.append(
+                {
+                    "id": str(uuid.uuid4()),
+                    "page_index": page_index,
+                    "type": "heading" if font_size >= 18 else "paragraph",
+                    "text": text,
+                    "original_text": text,
+                    "language": detect_language(text, requested),
+                    "direction": "rtl" if detect_language(text, requested) == "ar" else "ltr",
+                    "confidence": 1.0,
+                    "reading_order": len(blocks),
+                    "bbox": [x0 / width, y0 / height, x1 / width, y1 / height],
+                    "source": "digital_pdf_text",
+                }
+            )
+    return blocks
+
+
+def ocr_image(image: Image.Image, page_index: int, requested: list[str]) -> list[dict[str, Any]]:
+    languages = "+".join(requested) if requested else OCR_LANGUAGES
+    try:
+        data = pytesseract.image_to_data(
+            image.convert("RGB"),
+            lang=languages,
+            config="--psm 3",
+            output_type=pytesseract.Output.DICT,
+        )
+    except pytesseract.TesseractNotFoundError as exc:
+        raise RuntimeError("Tesseract OCR is not installed; use the provided Docker image.") from exc
+    except pytesseract.TesseractError as exc:
+        raise RuntimeError(f"Tesseract could not run for language set '{languages}': {exc}") from exc
+
+    width, height = image.size
+    lines: dict[tuple[int, int, int], list[tuple[str, float, int, int, int, int]]] = {}
+    for i, word in enumerate(data.get("text", [])):
+        word = word.strip()
+        try:
+            confidence = float(data["conf"][i])
+        except (ValueError, TypeError, KeyError):
+            continue
+        if not word or confidence < 0:
+            continue
+        key = (int(data["block_num"][i]), int(data["par_num"][i]), int(data["line_num"][i]))
+        lines.setdefault(key, []).append(
+            (
+                word,
+                confidence,
+                int(data["left"][i]),
+                int(data["top"][i]),
+                int(data["width"][i]),
+                int(data["height"][i]),
+            )
+        )
+
+    blocks = []
+    for words in lines.values():
+        text = " ".join(item[0] for item in words).strip()
+        if not text:
+            continue
+        x0 = min(item[2] for item in words)
+        y0 = min(item[3] for item in words)
+        x1 = max(item[2] + item[4] for item in words)
+        y1 = max(item[3] + item[5] for item in words)
+        confidence = sum(item[1] for item in words) / len(words) / 100
+        language = detect_language(text, requested)
+        blocks.append(
+            {
+                "id": str(uuid.uuid4()),
+                "page_index": page_index,
+                "type": "paragraph",
+                "text": text,
+                "original_text": text,
+                "language": language,
+                "direction": "rtl" if language == "ar" else "ltr",
+                "confidence": round(confidence, 4),
+                "reading_order": len(blocks),
+                "bbox": [x0 / width, y0 / height, x1 / width, y1 / height],
+                "source": "tesseract_ocr",
+            }
+        )
+    return blocks
+
+
+def analyze_document(store: Store, document_id: str, job_id: str, requested_languages: list[str]) -> None:
+    document = store.get_document(document_id)
+    if document is None:
+        store.update_job(job_id, status="failed", progress=0, stage="ingest", error="Document not found.")
+        return
+    try:
+        store.update_job(job_id, status="running", progress=0.02, stage="inspect")
+        path = Path(document["path"])
+        pages: list[dict[str, Any]] = []
+        if document["media_type"] == "application/pdf":
+            pdf = fitz.open(path)
+            if pdf.is_encrypted:
+                raise ValueError("Password-protected PDFs are not supported in this milestone.")
+            for index, page in enumerate(pdf):
+                try:
+                    width, height = float(page.rect.width), float(page.rect.height)
+                    text_blocks = text_blocks_from_pdf_page(page, index, width, height, requested_languages)
+                    if sum(len(block["text"]) for block in text_blocks) < 12:
+                        pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+                        image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+                        text_blocks = ocr_image(image, index, requested_languages)
+                        page_source = "tesseract_ocr"
+                    else:
+                        page_source = "digital_pdf_text"
+                    pages.append(
+                        {
+                            "id": str(uuid.uuid4()),
+                            "page_index": index,
+                            "width": width,
+                            "height": height,
+                            "source": page_source,
+                            "blocks": text_blocks,
+                            "error": None,
+                        }
+                    )
+                except Exception as page_error:
+                    pages.append(
+                        {
+                            "id": str(uuid.uuid4()),
+                            "page_index": index,
+                            "width": float(page.rect.width),
+                            "height": float(page.rect.height),
+                            "source": "unprocessed",
+                            "blocks": [],
+                            "error": str(page_error),
+                        }
+                    )
+                store.update_job(
+                    job_id,
+                    status="running",
+                    progress=0.05 + 0.9 * (index + 1) / max(len(pdf), 1),
+                    stage=f"page:{index + 1}/{len(pdf)}",
+                )
+            pdf.close()
+        else:
+            with Image.open(path) as image:
+                image.load()
+                width, height = image.size
+                blocks = ocr_image(image, 0, requested_languages)
+            pages.append(
+                {
+                    "id": str(uuid.uuid4()),
+                    "page_index": 0,
+                    "width": width,
+                    "height": height,
+                    "source": "tesseract_ocr",
+                    "blocks": blocks,
+                    "error": None,
+                }
+            )
+            store.update_job(job_id, status="running", progress=0.95, stage="page:1/1")
+
+        structure = {
+            "schema_version": "1.0",
+            "document_id": document_id,
+            "source_filename": document["filename"],
+            "page_count": len(pages),
+            "pages": pages,
+        }
+        store.save_structure(document_id, structure)
+        page_errors = [page["error"] for page in pages if page["error"]]
+        if len(page_errors) == len(pages):
+            store.update_job(job_id, status="failed", progress=1.0, stage="failed", error="; ".join(page_errors), result=structure)
+        else:
+            store.update_job(
+                job_id,
+                status="completed" if not page_errors else "completed_with_errors",
+                progress=1.0,
+                stage="complete",
+                error="; ".join(page_errors) if page_errors else None,
+                result=structure,
+            )
+    except Exception as error:
+        store.update_job(job_id, status="failed", progress=1.0, stage="failed", error=str(error))
+
+
+def public_document(document: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": document["id"],
+        "filename": document["filename"],
+        "media_type": document["media_type"],
+        "size_bytes": document["size_bytes"],
+        "page_count": document["page_count"],
+        "created_at": document["created_at"],
+        "has_structure": bool(document.get("structure_json")),
+    }
+
+
+def create_app(data_dir: Path | None = None) -> FastAPI:
+    app = FastAPI(title="Paper Document API", version="0.1.0")
+    app.state.store = Store(data_dir or Path(os.getenv("PAPER_DATA_DIR", "./data")))
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok", "service": "paper-document-api"}
+
+    @app.post("/documents", status_code=201)
+    async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
+        document_id = str(uuid.uuid4())
+        temp_path = app.state.store.upload_dir / f"{document_id}.upload"
+        size = 0
+        try:
+            with temp_path.open("wb") as target:
+                while chunk := await file.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > MAX_UPLOAD_BYTES:
+                        raise HTTPException(status_code=413, detail="File exceeds the configured upload limit.")
+                    target.write(chunk)
+            with temp_path.open("rb") as source:
+                header = source.read(16)
+
+            if header.startswith(b"%PDF-"):
+                media_type, suffix = "application/pdf", ".pdf"
+                try:
+                    pdf = fitz.open(temp_path)
+                    if pdf.is_encrypted:
+                        raise HTTPException(status_code=422, detail="Password-protected PDFs are not supported.")
+                    page_count = len(pdf)
+                    pdf.close()
+                except HTTPException:
+                    raise
+                except Exception as exc:
+                    raise HTTPException(status_code=422, detail="PDF is damaged or cannot be opened.") from exc
+                if page_count < 1 or page_count > MAX_PAGES:
+                    raise HTTPException(status_code=422, detail=f"PDF page count must be between 1 and {MAX_PAGES}.")
+            elif header.startswith(b"\x89PNG\r\n\x1a\n") or header.startswith(b"\xff\xd8\xff") or header[:4] in {b"II*\x00", b"MM\x00*"}:
+                media_type, suffix = "image/*", ".img"
+                try:
+                    with Image.open(temp_path) as image:
+                        image.verify()
+                    with Image.open(temp_path) as image:
+                        image.load()
+                        page_count = 1
+                except Exception as exc:
+                    raise HTTPException(status_code=422, detail="Image is damaged or unsupported.") from exc
+                file_extension = Path(file.filename or "").suffix.lower()
+                if file_extension not in SUPPORTED_IMAGE_SUFFIXES:
+                    file_extension = ".png" if header.startswith(b"\x89PNG") else ".jpg"
+                suffix = file_extension
+            else:
+                raise HTTPException(status_code=415, detail="Only valid PDF, PNG, JPEG, and TIFF files are supported.")
+
+            final_path = app.state.store.upload_dir / f"{document_id}{suffix}"
+            temp_path.replace(final_path)
+            record = {
+                "id": document_id,
+                "filename": Path(file.filename or f"document{suffix}").name[:255],
+                "media_type": media_type,
+                "path": str(final_path),
+                "size_bytes": size,
+                "page_count": page_count,
+                "created_at": utc_now(),
+            }
+            app.state.store.add_document(record)
+            return public_document(record)
+        except HTTPException:
+            temp_path.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            temp_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail="Could not safely store the uploaded document.") from exc
+        finally:
+            await file.close()
+
+    @app.get("/documents/{document_id}")
+    def get_document(document_id: str) -> dict[str, Any]:
+        document = app.state.store.get_document(document_id)
+        if document is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        return public_document(document)
+
+    @app.post("/documents/{document_id}/analyze", status_code=202)
+    def analyze(document_id: str, background: BackgroundTasks, languages: str = "ara,fra,eng") -> dict[str, Any]:
+        document = app.state.store.get_document(document_id)
+        if document is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        latest = app.state.store.latest_job_for_document(document_id)
+        if latest and latest["status"] in {"queued", "running", "completed", "completed_with_errors"}:
+            return latest
+        job_id = app.state.store.create_job(document_id)
+        requested = [part.strip().lower() for part in languages.split(",") if part.strip().lower() in SUPPORTED_OCR_LANGUAGES]
+        requested = requested[:3] or ["ara", "fra", "eng"]
+        background.add_task(analyze_document, app.state.store, document_id, job_id, requested)
+        return app.state.store.get_job(job_id) or {"id": job_id, "status": "queued"}
+
+    @app.get("/jobs/{job_id}")
+    def get_job(job_id: str) -> dict[str, Any]:
+        job = app.state.store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        return job
+
+    @app.post("/jobs/{job_id}/retry", status_code=202)
+    def retry_job(job_id: str, background: BackgroundTasks, languages: str = "ara,fra,eng") -> dict[str, Any]:
+        job = app.state.store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        if job["status"] not in {"failed", "completed_with_errors"}:
+            raise HTTPException(status_code=409, detail="Only failed jobs can be retried.")
+        app.state.store.update_job(job_id, status="queued", progress=0, stage="queued", error=None)
+        requested = [part.strip().lower() for part in languages.split(",") if part.strip().lower() in SUPPORTED_OCR_LANGUAGES]
+        requested = requested[:3] or ["ara", "fra", "eng"]
+        background.add_task(analyze_document, app.state.store, job["document_id"], job_id, requested)
+        return app.state.store.get_job(job_id) or job
+
+    @app.get("/documents/{document_id}/structure")
+    def get_structure(document_id: str) -> dict[str, Any]:
+        document = app.state.store.get_document(document_id)
+        if document is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        if not document["structure_json"]:
+            raise HTTPException(status_code=409, detail="Document has not been analyzed yet.")
+        return json.loads(document["structure_json"])
+
+    return app
+
+
+app = create_app()

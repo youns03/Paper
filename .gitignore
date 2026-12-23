@@ -17,3 +17,9 @@ local.properties
 .env
 debug.keystore
 .android-preview/
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+/backend/data/
+/data/
