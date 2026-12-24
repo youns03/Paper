@@ -39,10 +39,9 @@ private val LOCAL_DEV_HOSTS: Set<String> = setOf(
  * Rules:
  * - Must be an absolute http/https URL with a host.
  * - Must end with `/` after normalization (Retrofit requires this).
- * - HTTPS is required for every non-local host. Plain HTTP to a public
- *   host is rejected so documents are never sent in cleartext by accident.
- * - Private-LAN hosts (192.168.x.x, 10.x.x.x, 172.16-31.x.x) are treated
- *   as development hosts and allowed over HTTP.
+ * - Release builds require HTTPS for every host.
+ * - Debug builds may use HTTP only for localhost/emulator/private-LAN hosts
+ *   (192.168.x.x, 10.x.x.x, 172.16-31.x.x) during trusted local development.
  *
  * @return the normalized URL with a trailing slash, or null if invalid.
  */
