@@ -130,10 +130,10 @@ object PaperApiFactory {
     }
 
     fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .writeTimeout(120, TimeUnit.SECONDS)
-        .callTimeout(180, TimeUnit.SECONDS)
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(300, TimeUnit.SECONDS)
+        .writeTimeout(600, TimeUnit.SECONDS)
+        .callTimeout(900, TimeUnit.SECONDS)
         // Backend API calls must not silently follow redirects to another host
         // or downgrade an HTTPS request to cleartext HTTP.
         .followRedirects(false)
