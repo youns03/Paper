@@ -7,7 +7,7 @@ import pytest
 from PIL import Image, ImageDraw, ImageFont
 from fastapi.testclient import TestClient
 
-from app.main import create_app, detect_language, ocr_image
+from app.main import analyze_document, create_app, detect_language, ocr_image
 
 
 def make_digital_pdf(path: Path, text: str) -> None:
@@ -223,6 +223,66 @@ def test_api_token_protects_document_routes(monkeypatch: pytest.MonkeyPatch, tmp
         "/v1/session", headers={"Authorization": "Bearer test-secret"}
     ).json() == {"authenticated": True}
     assert client.get("/v1/session").status_code == 401
+
+
+def test_worker_recovery_reuses_completed_page_checkpoint(tmp_path: Path) -> None:
+    source = tmp_path / "restart.pdf"
+    pdf = fitz.open()
+    first = pdf.new_page(width=595, height=842)
+    first.insert_text((72, 100), "First page saved checkpoint.", fontsize=14)
+    second = pdf.new_page(width=595, height=842)
+    second.insert_text((72, 100), "Second page must be processed after restart.", fontsize=14)
+    pdf.save(source)
+    pdf.close()
+
+    app = create_app(tmp_path / "server-data")
+    client = TestClient(app)
+    with source.open("rb") as pdf_file:
+        document = client.post(
+            "/v1/documents", files={"file": ("restart.pdf", pdf_file)}
+        ).json()
+
+    store = app.state.store
+    job_id = store.create_job(document["id"], ["eng"])
+    saved_page = {
+        "id": "saved-page-before-restart",
+        "page_index": 0,
+        "width": 595.0,
+        "height": 842.0,
+        "source": "digital_pdf_text",
+        "blocks": [{
+            "id": "saved-block",
+            "page_index": 0,
+            "type": "paragraph",
+            "text": "First page saved checkpoint.",
+            "original_text": "First page saved checkpoint.",
+            "language": "en",
+            "direction": "ltr",
+            "confidence": 1.0,
+            "reading_order": 0,
+            "bbox": [0.1, 0.1, 0.8, 0.2],
+            "source": "digital_pdf_text",
+        }],
+        "error": None,
+    }
+    store.save_page_result(job_id, 0, status="completed", result=saved_page)
+    store.update_job(job_id, status="running", progress=0.5, stage="page:1/2")
+
+    recovered = store.recover_interrupted_jobs()
+    assert [item["id"] for item in recovered] == [job_id]
+    assert recovered[0]["status"] == "queued"
+
+    analyze_document(store, document["id"], job_id, ["eng"])
+
+    completed = store.get_job(job_id)
+    assert completed["status"] == "completed"
+    result_pages = completed["result"]["pages"]
+    assert result_pages[0]["id"] == "saved-page-before-restart"
+    assert result_pages[0]["blocks"][0]["text"] == "First page saved checkpoint."
+    assert any(
+        block["text"] == "Second page must be processed after restart."
+        for block in result_pages[1]["blocks"]
+    )
 
 
 def test_page_checkpoint_is_persisted_for_completed_job(tmp_path: Path) -> None:
