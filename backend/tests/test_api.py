@@ -1,5 +1,6 @@
 from pathlib import Path
 import shutil
+import time
 
 import fitz
 import pytest
@@ -15,6 +16,18 @@ def make_digital_pdf(path: Path, text: str) -> None:
     page.insert_text((72, 100), text, fontsize=14)
     pdf.save(path)
     pdf.close()
+
+
+def wait_for_job(client: TestClient, job_id: str, timeout_seconds: float = 15.0) -> dict:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        response = client.get(f"/jobs/{job_id}")
+        assert response.status_code == 200, response.text
+        job = response.json()
+        if job["status"] in {"completed", "completed_with_errors", "failed", "cancelled"}:
+            return job
+        time.sleep(0.05)
+    raise AssertionError(f"Job {job_id} did not finish within {timeout_seconds}s")
 
 
 def test_language_detection_avoids_guessing_ambiguous_latin_text() -> None:
@@ -41,7 +54,7 @@ def test_upload_analyze_and_fetch_real_pdf_text(tmp_path: Path) -> None:
     started = client.post(f"/documents/{document['id']}/analyze")
     assert started.status_code == 202, started.text
     job_id = started.json()["id"]
-    job = client.get(f"/jobs/{job_id}").json()
+    job = wait_for_job(client, job_id)
     assert job["status"] == "completed"
     assert job["progress"] == 1.0
 
@@ -90,9 +103,8 @@ def test_versioned_contract_and_cancelled_job(tmp_path: Path) -> None:
     analyzed = client.post(f"/v1/documents/{document['id']}/analysis-jobs")
     assert analyzed.status_code == 202, analyzed.text
     job_id = analyzed.json()["id"]
-    job = client.get(f"/v1/jobs/{job_id}")
-    assert job.status_code == 200
-    assert job.json()["status"] == "completed"
+    job = wait_for_job(client, job_id)
+    assert job["status"] == "completed"
     structure = client.get(f"/v1/documents/{document['id']}/structure")
     assert structure.status_code == 200
     assert structure.json()["schema_version"] == "1.0"
@@ -149,6 +161,8 @@ def test_page_checkpoint_is_persisted_for_completed_job(tmp_path: Path) -> None:
         document = client.post("/v1/documents", files={"file": ("checkpoint.pdf", pdf)}).json()
 
     job = client.post(f"/v1/documents/{document['id']}/analysis-jobs").json()
+    completed = wait_for_job(client, job["id"])
+    assert completed["status"] == "completed"
     pages = app.state.store.get_page_results(job["id"])
     assert pages[0]["status"] == "completed"
     assert pages[0]["result"]["page_index"] == 0
