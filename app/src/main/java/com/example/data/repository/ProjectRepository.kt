@@ -221,11 +221,14 @@ class ProjectRepository(
             updateStage(StageId.ANALYZE_PAGES, StageStatus.RUNNING, 0.1f, "تصيير وتحليل نوع كل صفحة...")
             val pages = mutableListOf<DocumentPage>()
             val total = doc.metadata.pageCount.coerceAtLeast(1)
-            for (i in 0 until total) {
-                val rendered = PdfProcessor.renderPage(doc.originalFilePath, dir, i)
+            PdfProcessor.renderPages(
+                pdfPath = doc.originalFilePath,
+                outputDir = dir,
+                pageCount = total
+            ) { rendered ->
                 pages.add(
                     DocumentPage(
-                        pageIndex = i,
+                        pageIndex = rendered.pageIndex,
                         widthPx = rendered.widthPx,
                         heightPx = rendered.heightPx,
                         pageType = rendered.classifiedType,
@@ -234,11 +237,12 @@ class ProjectRepository(
                         enhancedImagePath = rendered.bitmapPath
                     )
                 )
+                val current = pages.size
                 updateStage(
                     StageId.ANALYZE_PAGES,
                     StageStatus.RUNNING,
-                    (i + 1f) / total,
-                    "تحليل الصفحة ${i + 1} من $total (${rendered.classifiedType.name})"
+                    current.toFloat() / total,
+                    "تحليل الصفحة $current من $total (${rendered.classifiedType.name})"
                 )
             }
             doc = doc.copy(pages = pages)
