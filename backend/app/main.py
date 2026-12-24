@@ -8,6 +8,7 @@ import re
 import shutil
 import sqlite3
 import uuid
+import unicodedata
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -415,6 +416,17 @@ def detect_language(text: str, requested: list[str]) -> str:
     return "und"
 
 
+ 
+def detect_direction(text: str) -> str:
+    """Use the first strong Unicode bidi character, not merely Arabic presence."""
+    for character in text:
+        bidi = unicodedata.bidirectional(character)
+        if bidi in {"R", "AL"}:
+            return "rtl"
+        if bidi == "L":
+            return "ltr"
+    return "ltr"
+
 def _bbox_intersection_ratio(
     first: tuple[float, float, float, float],
     second: tuple[float, float, float, float],
@@ -530,7 +542,7 @@ def text_blocks_from_pdf_page(
                 "text": text,
                 "original_text": text,
                 "language": language,
-                "direction": "rtl" if language == "ar" else "ltr",
+                "direction": detect_direction(text),
                 "confidence": 1.0,
                 "reading_order": len(blocks),
                 "bbox": [x0 / width, top / height, x1 / width, bottom / height],
@@ -640,7 +652,7 @@ def ocr_image(image: Image.Image, page_index: int, requested: list[str]) -> list
 
     blocks = []
     for words in lines.values():
-        text = " ".join(item[0] for item in words).strip()
+        text = unicodedata.normalize("NFC", " ".join(item[0] for item in words)).strip()
         if not text:
             continue
         x0 = min(item[2] for item in words)
