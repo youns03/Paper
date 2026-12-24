@@ -390,7 +390,11 @@ private fun GeminiApiSettingsCard(
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
-                "تنبيه شروط Google والخصوصية: عند إتاحة تطبيق Gemini لمستخدمين في المملكة المتحدة أو المنطقة الاقتصادية الأوروبية أو سويسرا، تشترط شروط Google ربط المشروع بحساب Cloud Billing نشط. الرسوم الفعلية تعتمد على الاستهلاك والحصة المتاحة.",
+                "قيد أهلية مهم: شروط Gemini API الحالية تقصر الاستخدام على أغراض مهنية أو تجارية، لا تطبيقات الاستخدام الاستهلاكي، وتشترط ألا يكون التطبيق موجّهًا أو مرجح الاستخدام من أشخاص دون 18 عامًا. لا تستخدم هذا التكامل إذا كان Paper موجّهًا للجمهور العام للاستخدام الشخصي أو للقاصرين.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error
+            )
+            Text(
+                "لإتاحة API Client لمستخدمين في المملكة المتحدة أو المنطقة الاقتصادية الأوروبية أو سويسرا، يجب أن يكون مشروع Google Cloud المرتبط بالمفتاح متصلًا بحساب Cloud Billing نشطًا. قد تبقى بعض الطلبات ضمن الحصة المجانية، لكن وجود الفوترة النشطة مطلوب وقد تنشأ رسوم عند تجاوز الحصة أو استخدام خدمة مدفوعة.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error
             )
             Text(
