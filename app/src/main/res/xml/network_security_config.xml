@@ -1,21 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  Production default: cleartext HTTP is denied.
-  Cleartext is allowed ONLY for local development hosts used by the Android
-  emulator (10.0.2.2) and a physical device on a private LAN / localhost
-  during development. Production backend URLs must use HTTPS; the app-level
-  URL validator also rejects public http:// URLs.
--->
+<!-- Release builds trust system CAs and require HTTPS for all non-loopback hosts. -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
-
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">127.0.0.1</domain>
-        <domain includeSubdomains="false">localhost</domain>
-        <domain includeSubdomains="false">10.0.2.2</domain>
-    </domain-config>
 </network-security-config>
