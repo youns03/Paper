@@ -317,8 +317,80 @@ def detect_language(text: str, requested: list[str]) -> str:
     return "und"
 
 
-def text_blocks_from_pdf_page(page: fitz.Page, page_index: int, width: float, height: float, requested: list[str]) -> list[dict[str, Any]]:
+def _bbox_intersection_ratio(
+    first: tuple[float, float, float, float],
+    second: tuple[float, float, float, float],
+) -> float:
+    x0 = max(first[0], second[0])
+    y0 = max(first[1], second[1])
+    x1 = min(first[2], second[2])
+    y1 = min(first[3], second[3])
+    intersection = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    area = max(0.0, first[2] - first[0]) * max(0.0, first[3] - first[1])
+    return intersection / area if area > 0 else 0.0
+
+
+def table_blocks_from_pdf_page(
+    page: fitz.Page,
+    page_index: int,
+    width: float,
+    height: float,
+    requested: list[str],
+) -> list[dict[str, Any]]:
+    """Extract bordered/native PDF tables into editable row/cell data.
+
+    This intentionally targets tables whose grid is available to PyMuPDF's
+    table finder. It does not claim OCR table recognition for scanned pages.
+    """
+    finder = page.find_tables()
     blocks: list[dict[str, Any]] = []
+    for table in finder.tables:
+        extracted = table.extract()
+        rows = [
+            [str(cell or "").strip() for cell in row]
+            for row in extracted
+        ]
+        while rows and not any(cell for cell in rows[-1]):
+            rows.pop()
+        if not rows or not any(cell for row in rows for cell in row):
+            continue
+
+        x0, y0, x1, y1 = (float(value) for value in table.bbox)
+        all_text = " ".join(cell for row in rows for cell in row if cell)
+        is_rtl = any("\u0600" <= char <= "\u06ff" for char in all_text)
+        blocks.append(
+            {
+                "id": str(uuid.uuid4()),
+                "page_index": page_index,
+                "type": "table",
+                "text": "",
+                "original_text": "",
+                "language": detect_language(all_text, requested),
+                "direction": "rtl" if is_rtl else "ltr",
+                "confidence": 1.0,
+                "reading_order": 0,
+                "bbox": [x0 / width, y0 / height, x1 / width, y1 / height],
+                "source": "digital_pdf_table",
+                "table_data": {
+                    "rows": rows,
+                    "has_header_row": len(rows) > 1,
+                    "is_rtl": is_rtl,
+                },
+            }
+        )
+    return blocks
+
+
+def text_blocks_from_pdf_page(
+    page: fitz.Page,
+    page_index: int,
+    width: float,
+    height: float,
+    requested: list[str],
+    excluded_regions: list[tuple[float, float, float, float]] | None = None,
+) -> list[dict[str, Any]]:
+    blocks: list[dict[str, Any]] = []
+    excluded_regions = excluded_regions or []
     raw_blocks = page.get_text("dict").get("blocks", [])
     for raw in raw_blocks:
         if raw.get("type") != 0:
@@ -329,8 +401,12 @@ def text_blocks_from_pdf_page(page: fitz.Page, page_index: int, width: float, he
             text = "".join(span.get("text", "") for span in spans).strip()
             if not text:
                 continue
-            x0, y0, x1, y1 = line.get("bbox", raw.get("bbox", (0, 0, width, height)))
+            x0, y0, x1, y1 = (float(value) for value in line.get("bbox", raw.get("bbox", (0, 0, width, height))))
+            line_bbox = (x0, y0, x1, y1)
+            if any(_bbox_intersection_ratio(line_bbox, region) >= 0.5 for region in excluded_regions):
+                continue
             font_size = max((float(span.get("size", 12)) for span in spans), default=12.0)
+            language = detect_language(text, requested)
             blocks.append(
                 {
                     "id": str(uuid.uuid4()),
@@ -338,14 +414,45 @@ def text_blocks_from_pdf_page(page: fitz.Page, page_index: int, width: float, he
                     "type": "heading" if font_size >= 18 else "paragraph",
                     "text": text,
                     "original_text": text,
-                    "language": detect_language(text, requested),
-                    "direction": "rtl" if detect_language(text, requested) == "ar" else "ltr",
+                    "language": language,
+                    "direction": "rtl" if language == "ar" else "ltr",
                     "confidence": 1.0,
                     "reading_order": len(blocks),
                     "bbox": [x0 / width, y0 / height, x1 / width, y1 / height],
                     "source": "digital_pdf_text",
                 }
             )
+    return blocks
+
+
+def extract_digital_pdf_page_blocks(
+    page: fitz.Page,
+    page_index: int,
+    width: float,
+    height: float,
+    requested: list[str],
+) -> list[dict[str, Any]]:
+    tables = table_blocks_from_pdf_page(page, page_index, width, height, requested)
+    excluded_regions = [
+        (
+            block["bbox"][0] * width,
+            block["bbox"][1] * height,
+            block["bbox"][2] * width,
+            block["bbox"][3] * height,
+        )
+        for block in tables
+    ]
+    blocks = text_blocks_from_pdf_page(
+        page, page_index, width, height, requested, excluded_regions
+    ) + tables
+    blocks.sort(
+        key=lambda block: (
+            block["bbox"][1],
+            -block["bbox"][0] if block["direction"] == "rtl" else block["bbox"][0],
+        )
+    )
+    for order, block in enumerate(blocks):
+        block["reading_order"] = order
     return blocks
 
 
@@ -446,7 +553,9 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                     continue
                 try:
                     width, height = float(page.rect.width), float(page.rect.height)
-                    text_blocks = text_blocks_from_pdf_page(page, index, width, height, requested_languages)
+                    text_blocks = extract_digital_pdf_page_blocks(
+                        page, index, width, height, requested_languages
+                    )
                     if sum(len(block["text"]) for block in text_blocks) < 12:
                         pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
                         image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
