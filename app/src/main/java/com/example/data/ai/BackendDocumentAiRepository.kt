@@ -3,7 +3,6 @@ package com.example.data.ai
 import com.example.data.quality.QualityEngine
 import com.example.data.remote.BackendApiException
 import com.example.data.remote.BackendMappers
-import com.example.data.remote.BackendStructure
 import com.example.data.remote.PaperApiFactory
 import com.example.data.remote.PaperApiService
 import com.example.data.remote.parseBackendErrorBody
@@ -62,9 +61,12 @@ class BackendDocumentAiRepository(
         { url, token -> PaperApiFactory.create(url, token) }
 ) : DocumentAiRepository {
 
-    // Cached structure per source file path, fetched once per pipeline run.
+    // Keep converted domain blocks, not a second full copy of wire DTO page payloads.
     @Volatile
-    private var cachedStructure: BackendStructure? = null
+    private var cachedPageBlocks: Map<Int, List<DocumentBlock>>? = null
+
+    @Volatile
+    private var cachedDetectedAppLanguages: List<String> = emptyList()
 
     @Volatile
     private var cachedSourcePath: String? = null
@@ -161,19 +163,21 @@ class BackendDocumentAiRepository(
             throw BackendApiException(null, "أُلغيت معالجة المستند بناءً على طلب المستخدم.")
         }
 
-        var structure = job.result
+        val structure = job.result
             ?: callApi("جلب فهرس المستند من الخادم") { api.getStructureManifest(uploaded.id) }
 
-        // Long PDFs keep page payloads on the backend. Fetch each persisted page
-        // separately so neither the HTTP response nor Moshi must decode a 200-page blob.
+        // Long PDFs keep page payloads on the backend. Fetch and map one page at
+        // a time, avoiding a second in-memory copy of all wire-format page DTOs.
+        val resultBlocks = linkedMapOf<Int, List<DocumentBlock>>()
+        val detectedLanguages = linkedSetOf<String>()
         if (structure.pagesPaged || (structure.pages.isEmpty() && structure.pageCount > 0)) {
-            val pages = ArrayList<com.example.data.remote.BackendPage>(structure.pageCount)
             for (pageIndex in 0 until structure.pageCount) {
                 currentCoroutineContext().ensureActive()
                 val page = callApi("جلب الصفحة ${pageIndex + 1} من ${structure.pageCount}") {
                     api.getStructurePage(uploaded.id, pageIndex)
                 }
-                pages += page
+                resultBlocks[page.pageIndex] = BackendMappers.toDocumentBlocks(page)
+                detectedLanguages += BackendMappers.detectedAppLanguages(listOf(page))
                 onProgress(
                     BackendOcrProgress(
                         stage = "download_page:${pageIndex + 1}/${structure.pageCount}",
@@ -181,18 +185,19 @@ class BackendDocumentAiRepository(
                     )
                 )
             }
-            structure = structure.copy(pages = pages, pagesPaged = false)
+        } else {
+            structure.pages.forEach { page ->
+                resultBlocks[page.pageIndex] = BackendMappers.toDocumentBlocks(page)
+                detectedLanguages += BackendMappers.detectedAppLanguages(listOf(page))
+            }
         }
-        cachedStructure = structure
-
-        return structure.pages.associate { page ->
-            page.pageIndex to BackendMappers.toDocumentBlocks(page)
-        }
+        cachedPageBlocks = resultBlocks
+        cachedDetectedAppLanguages = detectedLanguages.toList()
+        return resultBlocks
     }
 
     /** Detected app language codes (`ar`/`fr`/`en`) from the last fetched structure. */
-    fun lastDetectedAppLanguages(): List<String> =
-        cachedStructure?.let { BackendMappers.detectedAppLanguages(it.pages) } ?: emptyList()
+    fun lastDetectedAppLanguages(): List<String> = cachedDetectedAppLanguages
 
     override suspend fun extractStructuredBlocks(
         pageIndex: Int,
@@ -204,9 +209,7 @@ class BackendDocumentAiRepository(
         // The pipeline calls analyzeDocument(...) before this legacy entry
         // point, so the structure is already cached. If it is not (direct
         // callers/tests), return an empty list rather than uploading again.
-        val structure = cachedStructure ?: return emptyList()
-        val page = structure.pages.firstOrNull { it.pageIndex == pageIndex } ?: return emptyList()
-        return BackendMappers.toDocumentBlocks(page)
+        return cachedPageBlocks?.get(pageIndex) ?: emptyList()
     }
 
     override suspend fun rewriteText(request: RewriteRequest): RewriteResult = RewriteResult(
