@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# Keep only the newest run for each event/branch pair. Push and PR checks remain independent.
+concurrency:
+  group: paper-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+
 jobs:
   backend-tests:
     name: Backend tests (Python)
@@ -51,8 +56,7 @@ jobs:
           packages: "platform-tools platforms;android-37.0 build-tools;37.0.0"
       - name: Run Android unit tests
         run: |
-          # Maven Central intermittently returns HTTP 429 for this large
-          # Robolectric artifact; retry a few times before failing the job.
+          # Retry transient dependency-resolution or repository throttling failures.
           for attempt in 1 2 3; do
             ./gradlew :app:testDebugUnitTest --stacktrace && break
             if [ "$attempt" = "3" ]; then exit 1; fi
