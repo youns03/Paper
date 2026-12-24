@@ -995,7 +995,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             seen_page_indices: set[int] = set()
             for enhanced_upload in enhanced_pages or []:
                 safe_name = Path(enhanced_upload.filename or "").name
-                match = re.fullmatch(r"page_(\\d+)\\.(png|jpg|jpeg)", safe_name, flags=re.IGNORECASE)
+                match = re.fullmatch(r"page_(\d+)\.(png|jpg|jpeg)", safe_name, flags=re.IGNORECASE)
                 if match is None:
                     raise HTTPException(
                         status_code=422,
