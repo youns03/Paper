@@ -23,6 +23,7 @@ import com.example.domain.model.ExportQuality
 import com.example.domain.model.ExportResult
 import com.example.domain.model.ExportSettings
 import com.example.domain.model.ProjectDocument
+import com.example.domain.model.ReconstructionMode
 import com.example.domain.model.TemplateCatalog
 import com.example.domain.model.TextDirection
 import java.io.File
@@ -95,6 +96,225 @@ object DocumentExporter {
         return ResourcesCompat.getFont(context, resId) ?: Typeface.DEFAULT
     }
 
+    /**
+     * Rebuilds an editable PDF using OCR geometry. This keeps each source page as one output
+     * page and positions text/table/image blocks in their normalized bounding boxes. It is an
+     * approximation of the source layout, not a pixel-identical reproduction.
+     */
+    private fun exportPositionedPdf(
+        context: Context,
+        document: ProjectDocument,
+        template: DesignTemplate,
+        settings: ExportSettings,
+        outFile: File
+    ): Int {
+        val pdf = PdfDocument()
+        val baseShort = minOf(settings.pageSize.widthPt, settings.pageSize.heightPt)
+        val baseLong = maxOf(settings.pageSize.widthPt, settings.pageSize.heightPt)
+        val margin = 18f
+        val headingTypeface = resolveTypeface(context, template.headingFontKey)
+        val bodyTypeface = resolveTypeface(context, template.bodyFontKey)
+        val headingColor = Color.parseColor(template.primaryHex)
+        val bodyColor = Color.parseColor(template.bodyTextHex)
+        val tableHeaderColor = Color.parseColor(template.tableHeaderBgHex)
+        val tableBorderColor = Color.parseColor(template.tableBorderHex)
+        val headerSpace = if (settings.includeHeadersFooters) 24f else 0f
+        val footerSpace = if (settings.includeHeadersFooters || settings.includePageNumbers) 24f else 0f
+
+        document.pages.sortedBy { it.pageIndex }.forEachIndexed { pageNumberIndex, page ->
+            val landscape = page.widthPx > page.heightPx
+            val pageW = if (landscape) baseLong else baseShort
+            val pageH = if (landscape) baseShort else baseLong
+            val pageNumber = pageNumberIndex + 1
+            val outputPage = pdf.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, pageNumber).create())
+            val canvas = outputPage.canvas
+            canvas.drawColor(Color.WHITE)
+
+            if (settings.includeHeadersFooters) {
+                drawTextBlock(
+                    canvas, document.metadata.title, bodyTypeface, 8.5f, Color.GRAY,
+                    margin, 7f, (pageW - margin * 2).toInt(),
+                    Layout.Alignment.ALIGN_NORMAL, TextDirection.AUTO
+                )
+                canvas.drawLine(
+                    margin, margin, pageW - margin, margin,
+                    Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = tableBorderColor
+                        strokeWidth = 0.5f
+                    }
+                )
+            }
+
+            val contentLeft = margin
+            val contentTop = margin + headerSpace
+            val contentWidth = (pageW - margin * 2f).coerceAtLeast(40f)
+            val contentHeight = (pageH - margin * 2f - headerSpace - footerSpace).coerceAtLeast(40f)
+
+            page.blocks.sortedBy { it.readingOrder }.forEach { block ->
+                val bounds = block.boundingBox
+                val leftFraction = bounds.left.coerceIn(0f, 1f)
+                val topFraction = bounds.top.coerceIn(0f, 1f)
+                val rightFraction = bounds.right.coerceIn(leftFraction, 1f)
+                val bottomFraction = bounds.bottom.coerceIn(topFraction, 1f)
+                val left = contentLeft + leftFraction * contentWidth
+                val top = contentTop + topFraction * contentHeight
+                val right = contentLeft + rightFraction * contentWidth
+                val bottom = contentTop + bottomFraction * contentHeight
+                val boxWidth = (right - left).coerceAtLeast(18f)
+                val boxHeight = (bottom - top).coerceAtLeast(10f)
+                val box = RectF(left, top, left + boxWidth, top + boxHeight)
+
+                when (block.type) {
+                    BlockType.TABLE -> {
+                        val table = block.tableData
+                        if (table != null && table.rows.isNotEmpty()) {
+                            val columnCount = table.rows.maxOf { it.size }.coerceAtLeast(1)
+                            val rowHeight = boxHeight / table.rows.size.coerceAtLeast(1)
+                            val columnWidth = boxWidth / columnCount
+                            val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                color = tableBorderColor
+                                style = Paint.Style.STROKE
+                                strokeWidth = 0.6f
+                            }
+                            table.rows.forEachIndexed { rowIndex, row ->
+                                val orderedCells = if (table.isRtl) row.reversed() else row
+                                for (columnIndex in 0 until columnCount) {
+                                    val cell = RectF(
+                                        box.left + columnIndex * columnWidth,
+                                        box.top + rowIndex * rowHeight,
+                                        box.left + (columnIndex + 1) * columnWidth,
+                                        box.top + (rowIndex + 1) * rowHeight
+                                    )
+                                    val isHeader = table.hasHeaderRow && rowIndex == 0
+                                    canvas.drawRect(
+                                        cell,
+                                        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                            color = if (isHeader) tableHeaderColor else Color.WHITE
+                                        }
+                                    )
+                                    canvas.drawRect(cell, border)
+                                    val cellText = orderedCells.getOrNull(columnIndex).orEmpty()
+                                    val fontSize = (rowHeight * 0.42f).coerceIn(5.5f, 9.5f)
+                                    canvas.save()
+                                    canvas.clipRect(cell.left + 2f, cell.top + 1f, cell.right - 2f, cell.bottom - 1f)
+                                    drawTextBlock(
+                                        canvas,
+                                        cellText,
+                                        if (isHeader) headingTypeface else bodyTypeface,
+                                        fontSize,
+                                        if (isHeader) Color.WHITE else bodyColor,
+                                        cell.left + 3f,
+                                        cell.top + 2f,
+                                        (cell.width() - 6f).toInt().coerceAtLeast(12),
+                                        Layout.Alignment.ALIGN_CENTER,
+                                        if (table.isRtl) TextDirection.RTL else TextDirection.LTR
+                                    )
+                                    canvas.restore()
+                                }
+                            }
+                        }
+                    }
+
+                    BlockType.IMAGE -> {
+                        val imagePath = block.imagePath
+                        if (settings.includeImages && !imagePath.isNullOrBlank() && File(imagePath).isFile) {
+                            val bitmap = BitmapFactory.decodeFile(imagePath)
+                            if (bitmap != null) {
+                                val scale = minOf(
+                                    box.width() / bitmap.width.coerceAtLeast(1),
+                                    box.height() / bitmap.height.coerceAtLeast(1)
+                                )
+                                val drawWidth = bitmap.width * scale
+                                val drawHeight = bitmap.height * scale
+                                val destination = RectF(
+                                    box.centerX() - drawWidth / 2f,
+                                    box.centerY() - drawHeight / 2f,
+                                    box.centerX() + drawWidth / 2f,
+                                    box.centerY() + drawHeight / 2f
+                                )
+                                canvas.drawBitmap(
+                                    bitmap, null, destination,
+                                    Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                                )
+                                bitmap.recycle()
+                            }
+                        }
+                    }
+
+                    else -> {
+                        val text = when (block.type) {
+                            BlockType.BULLET_LIST -> block.text.lines()
+                                .filter { it.isNotBlank() }.joinToString("\n") { "• $it" }
+                            BlockType.NUMBERED_LIST -> block.text.lines()
+                                .filter { it.isNotBlank() }
+                                .mapIndexed { index, line -> "${index + 1}. $line" }
+                                .joinToString("\n")
+                            else -> block.text
+                        }
+                        if (text.isNotBlank()) {
+                            val isHeading = block.type in setOf(
+                                BlockType.HEADING_1, BlockType.HEADING_2, BlockType.HEADING_3
+                            )
+                            val typeface = if (isHeading || block.style.isBold) headingTypeface else bodyTypeface
+                            val baseFontSize = when (block.type) {
+                                BlockType.HEADING_1 -> block.style.fontSizeSp.coerceIn(14f, 24f)
+                                BlockType.HEADING_2 -> block.style.fontSizeSp.coerceIn(12f, 20f)
+                                BlockType.HEADING_3 -> block.style.fontSizeSp.coerceIn(10f, 17f)
+                                BlockType.FOOTER, BlockType.FOOTNOTE -> block.style.fontSizeSp.coerceIn(6f, 10f)
+                                else -> block.style.fontSizeSp.coerceIn(6.5f, 16f)
+                            }
+                            var fontSize = baseFontSize
+                            while (
+                                fontSize > 5.5f &&
+                                measureTextHeight(text, typeface, fontSize, box.width().toInt()) > box.height()
+                            ) {
+                                fontSize -= 0.5f
+                            }
+
+                            if (block.type == BlockType.QUOTE) {
+                                canvas.drawRoundRect(
+                                    box, 4f, 4f,
+                                    Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F4EFE6") }
+                                )
+                            }
+                            canvas.save()
+                            canvas.clipRect(box)
+                            drawTextBlock(
+                                canvas, text, typeface, fontSize,
+                                if (isHeading) headingColor else bodyColor,
+                                box.left + 2f, box.top + 1f,
+                                (box.width() - 4f).toInt().coerceAtLeast(12),
+                                mapAlignment(block.style.alignment), block.style.direction
+                            )
+                            canvas.restore()
+                        }
+                    }
+                }
+            }
+
+            if (settings.includeHeadersFooters || settings.includePageNumbers) {
+                val footer = buildString {
+                    if (settings.includePageNumbers) append("صفحة $pageNumber")
+                    if (settings.includeHeadersFooters) {
+                        if (isNotEmpty()) append(" • ")
+                        append("ورق ستوديو")
+                    }
+                }
+                drawTextBlock(
+                    canvas, footer, bodyTypeface, 7.5f, Color.GRAY,
+                    margin, pageH - margin - 7f, (pageW - margin * 2).toInt(),
+                    Layout.Alignment.ALIGN_CENTER, TextDirection.RTL
+                )
+            }
+
+            pdf.finishPage(outputPage)
+        }
+
+        FileOutputStream(outFile).use { pdf.writeTo(it) }
+        pdf.close()
+        return document.pages.size.coerceAtLeast(1)
+    }
+
     private fun exportPdf(
         context: Context,
         document: ProjectDocument,
@@ -102,6 +322,11 @@ object DocumentExporter {
         settings: ExportSettings,
         outFile: File
     ): Int {
+        if (document.reconstructionMode == ReconstructionMode.PRESERVE_ORIGINAL &&
+            document.pages.isNotEmpty()
+        ) {
+            return exportPositionedPdf(context, document, template, settings, outFile)
+        }
         val pdf = PdfDocument()
         val pageW = settings.pageSize.widthPt
         val pageH = settings.pageSize.heightPt
