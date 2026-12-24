@@ -13,7 +13,7 @@ from typing import Any, Iterator
 
 import fitz
 import pytesseract
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
 from PIL import Image, ImageFile
 
@@ -54,6 +54,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY,
                     document_id TEXT NOT NULL,
+                    languages TEXT NOT NULL DEFAULT 'ara,fra,eng',
                     status TEXT NOT NULL,
                     progress REAL NOT NULL,
                     stage TEXT NOT NULL,
@@ -80,6 +81,9 @@ class Store:
                     ON job_pages(job_id, status);
                 """
             )
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)").fetchall()}
+            if "languages" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN languages TEXT NOT NULL DEFAULT 'ara,fra,eng'")
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -114,14 +118,15 @@ class Store:
                 (json.dumps(structure, ensure_ascii=False), document_id),
             )
 
-    def create_job(self, document_id: str) -> str:
+    def create_job(self, document_id: str, requested_languages: list[str] | None = None) -> str:
         job_id = str(uuid.uuid4())
         now = utc_now()
+        languages = ",".join(requested_languages or ["ara", "fra", "eng"])
         with self.connect() as db:
             db.execute(
-                "INSERT INTO jobs (id, document_id, status, progress, stage, created_at, updated_at) "
-                "VALUES (?, ?, 'queued', 0, 'queued', ?, ?)",
-                (job_id, document_id, now, now),
+                "INSERT INTO jobs (id, document_id, languages, status, progress, stage, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'queued', 0, 'queued', ?, ?)",
+                (job_id, document_id, languages, now, now),
             )
             page_count = db.execute(
                 "SELECT page_count FROM documents WHERE id = ?", (document_id,)
@@ -144,6 +149,26 @@ class Store:
                 "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at"
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def claim_next_job(self) -> dict[str, Any] | None:
+        """Atomically claim the oldest queued job across workers sharing this SQLite DB."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT id FROM jobs WHERE status = 'queued' ORDER BY created_at, id LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            job_id = row["id"]
+            updated = db.execute(
+                "UPDATE jobs SET status = 'running', stage = 'claimed', updated_at = ? "
+                "WHERE id = ? AND status = 'queued'",
+                (utc_now(), job_id),
+            )
+            if updated.rowcount != 1:
+                return None
+            claimed = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return dict(claimed) if claimed else None
 
     def get_page_results(self, job_id: str) -> dict[int, dict[str, Any]]:
         with self.connect() as db:
@@ -201,6 +226,14 @@ class Store:
                 "UPDATE job_pages SET status = 'running', updated_at = ? "
                 "WHERE job_id = ? AND status IN ('queued', 'running')",
                 (utc_now(), job_id),
+            )
+
+    def set_job_languages(self, job_id: str, requested_languages: list[str]) -> None:
+        languages = ",".join(requested_languages or ["ara", "fra", "eng"])
+        with self.connect() as db:
+            db.execute(
+                "UPDATE jobs SET languages = ?, updated_at = ? WHERE id = ?",
+                (languages, utc_now(), job_id),
             )
 
     def update_job(
@@ -537,20 +570,50 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         return await call_next(request)
 
     @app.on_event("startup")
-    async def recover_pending_jobs() -> None:
-        jobs = app.state.store.recover_interrupted_jobs()
+    async def start_durable_job_worker() -> None:
+        # Recover jobs claimed by a process that stopped unexpectedly. Completed
+        # page checkpoints remain intact and are skipped by analyze_document.
+        app.state.store.recover_interrupted_jobs()
 
-        async def run_recovery() -> None:
-            for job in jobs:
-                await asyncio.to_thread(
-                    analyze_document,
-                    app.state.store,
-                    job["document_id"],
-                    job["id"],
-                    ["ara", "fra", "eng"],
-                )
+        async def run_queue() -> None:
+            while True:
+                job = await asyncio.to_thread(app.state.store.claim_next_job)
+                if job is None:
+                    await asyncio.sleep(0.4)
+                    continue
+                requested = [
+                    part.strip().lower()
+                    for part in str(job.get("languages") or "ara,fra,eng").split(",")
+                    if part.strip().lower() in SUPPORTED_OCR_LANGUAGES
+                ] or ["ara", "fra", "eng"]
+                try:
+                    await asyncio.to_thread(
+                        analyze_document,
+                        app.state.store,
+                        job["document_id"],
+                        job["id"],
+                        requested,
+                    )
+                except Exception as error:
+                    app.state.store.update_job(
+                        job["id"],
+                        status="failed",
+                        progress=0,
+                        stage="worker_failed",
+                        error=f"Worker failed: {error}",
+                    )
 
-        app.state.recovery_task = asyncio.create_task(run_recovery())
+        app.state.job_worker_task = asyncio.create_task(run_queue())
+
+    @app.on_event("shutdown")
+    async def stop_durable_job_worker() -> None:
+        task = getattr(app.state, "job_worker_task", None)
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -646,17 +709,16 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         return public_document(document)
 
     @app.post("/documents/{document_id}/analyze", status_code=202)
-    def analyze(document_id: str, background: BackgroundTasks, languages: str = "ara,fra,eng") -> dict[str, Any]:
+    def analyze(document_id: str, languages: str = "ara,fra,eng") -> dict[str, Any]:
         document = app.state.store.get_document(document_id)
         if document is None:
             raise HTTPException(status_code=404, detail="Document not found.")
         latest = app.state.store.latest_job_for_document(document_id)
         if latest and latest["status"] in {"queued", "running", "completed", "completed_with_errors"}:
             return latest
-        job_id = app.state.store.create_job(document_id)
         requested = [part.strip().lower() for part in languages.split(",") if part.strip().lower() in SUPPORTED_OCR_LANGUAGES]
         requested = requested[:3] or ["ara", "fra", "eng"]
-        background.add_task(analyze_document, app.state.store, document_id, job_id, requested)
+        job_id = app.state.store.create_job(document_id, requested)
         return app.state.store.get_job(job_id) or {"id": job_id, "status": "queued"}
 
     @app.get("/jobs/{job_id}")
@@ -667,16 +729,16 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         return job
 
     @app.post("/jobs/{job_id}/retry", status_code=202)
-    def retry_job(job_id: str, background: BackgroundTasks, languages: str = "ara,fra,eng") -> dict[str, Any]:
+    def retry_job(job_id: str, languages: str = "ara,fra,eng") -> dict[str, Any]:
         job = app.state.store.get_job(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Job not found.")
         if job["status"] not in {"failed", "completed_with_errors"}:
             raise HTTPException(status_code=409, detail="Only failed jobs can be retried.")
-        app.state.store.update_job(job_id, status="queued", progress=0, stage="queued", error=None)
         requested = [part.strip().lower() for part in languages.split(",") if part.strip().lower() in SUPPORTED_OCR_LANGUAGES]
         requested = requested[:3] or ["ara", "fra", "eng"]
-        background.add_task(analyze_document, app.state.store, job["document_id"], job_id, requested)
+        app.state.store.set_job_languages(job_id, requested)
+        app.state.store.update_job(job_id, status="queued", progress=0, stage="queued", error=None, result=None)
         return app.state.store.get_job(job_id) or job
 
     @app.post("/jobs/{job_id}/cancel", status_code=202)
