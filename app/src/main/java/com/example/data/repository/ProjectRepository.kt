@@ -205,6 +205,26 @@ class ProjectRepository(
                 saveDocument(doc, status = "ERROR")
                 return@withContext doc
             }
+            if (
+                check.pageCount > PdfProcessor.MAX_SUPPORTED_PAGE_COUNT ||
+                check.fileSizeBytes > PdfProcessor.MAX_SOURCE_FILE_BYTES
+            ) {
+                val reason = when {
+                    check.pageCount > PdfProcessor.MAX_SUPPORTED_PAGE_COUNT ->
+                        "الحد المدعوم هو ${PdfProcessor.MAX_SUPPORTED_PAGE_COUNT} صفحة لكل مستند."
+                    else -> "حجم الملف يتجاوز الحد المدعوم وهو 250 MiB."
+                }
+                updateStage(
+                    StageId.INGEST,
+                    StageStatus.FAILED,
+                    0f,
+                    "الملف أكبر من حدود المعالجة",
+                    System.currentTimeMillis() - t0,
+                    reason
+                )
+                saveDocument(doc, status = "ERROR")
+                return@withContext doc
+            }
             doc = doc.copy(
                 metadata = doc.metadata.copy(
                     pageCount = check.pageCount,
