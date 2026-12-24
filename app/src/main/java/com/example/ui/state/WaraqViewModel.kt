@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -204,7 +205,7 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
      * @return true when the backend answered with status "ok".
      */
     suspend fun testBackendConnection(): Boolean {
-        val prefs = userPrefs.value
+        val prefs = prefsRepo.prefsFlow.first()
         if (prefs.backendBaseUrl.isBlank() || prefs.backendApiToken.isBlank()) return false
         return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             kotlinx.coroutines.withTimeoutOrNull(8_000L) {
