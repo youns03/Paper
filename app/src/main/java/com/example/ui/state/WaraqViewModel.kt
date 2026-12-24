@@ -204,15 +204,18 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
      * @return true when the backend answered with status "ok".
      */
     suspend fun testBackendConnection(): Boolean {
-        val url = userPrefs.value.backendBaseUrl
+        val prefs = userPrefs.value
+        if (prefs.backendBaseUrl.isBlank() || prefs.backendApiToken.isBlank()) return false
         return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching {
-                val api = com.example.data.remote.PaperApiFactory.create(
-                    url,
-                    userPrefs.value.backendApiToken.takeIf { it.isNotBlank() }
-                )
-                api.health().status == "ok" && api.session().authenticated
-            }.getOrDefault(false)
+            kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                runCatching {
+                    val api = com.example.data.remote.PaperApiFactory.create(
+                        prefs.backendBaseUrl,
+                        prefs.backendApiToken
+                    )
+                    api.health().status == "ok" && api.session().authenticated
+                }.getOrDefault(false)
+            } ?: false
         }
     }
 
@@ -275,27 +278,37 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
             _bannerMessage.value = pending.inspection.errorMessage ?: "الملف غير صالح للمعالجة"
             return
         }
-        val initialDoc = ProjectDocument(
-            id = pending.projectId,
-            metadata = com.example.domain.model.DocumentMetadata(
-                title = pending.inspection.sourceFileName.substringBeforeLast('.'),
-                sourceFileName = pending.inspection.sourceFileName,
-                fileSizeBytes = pending.inspection.fileSizeBytes,
-                pageCount = pending.inspection.pageCount,
-                detectedLanguages = pending.selectedLanguages.ifEmpty { setOf("ar") }.toList()
-            ),
-            originalFilePath = pending.inspection.originalFilePath,
-            workingFilePath = pending.inspection.originalFilePath,
-            reconstructionMode = pending.reconstructionMode,
-            templateId = pending.templateId,
-            enhancementOptions = pending.enhancement,
-            stages = defaultStages()
-        )
-        _lastIsBuiltInSample.value = pending.isBuiltInSample
-        _activeDocument.value = initialDoc
-        _activePageIndex.value = 0
-        navigateTo(AppScreen.Pipeline)
-        executePipeline(initialDoc, pending.isBuiltInSample, StageId.INGEST)
+        viewModelScope.launch {
+            _bannerMessage.value = "جارٍ التحقق من خادم OCR قبل بدء المعالجة..."
+            if (!testBackendConnection()) {
+                _bannerMessage.value =
+                    "لم يبدأ التحليل لأن خادم Paper غير متصل أو لم تتم تهيئته. افتح الإعدادات وأدخل عنوان خادم FastAPI القابل للوصول ورمز PAPER_API_TOKEN. على الهاتف الحقيقي لا تستخدم 10.0.2.2؛ هذا العنوان للمحاكي فقط."
+                navigateTo(AppScreen.Settings)
+                return@launch
+            }
+            _bannerMessage.value = null
+            val initialDoc = ProjectDocument(
+                id = pending.projectId,
+                metadata = com.example.domain.model.DocumentMetadata(
+                    title = pending.inspection.sourceFileName.substringBeforeLast('.'),
+                    sourceFileName = pending.inspection.sourceFileName,
+                    fileSizeBytes = pending.inspection.fileSizeBytes,
+                    pageCount = pending.inspection.pageCount,
+                    detectedLanguages = pending.selectedLanguages.ifEmpty { setOf("ar") }.toList()
+                ),
+                originalFilePath = pending.inspection.originalFilePath,
+                workingFilePath = pending.inspection.originalFilePath,
+                reconstructionMode = pending.reconstructionMode,
+                templateId = pending.templateId,
+                enhancementOptions = pending.enhancement,
+                stages = defaultStages()
+            )
+            _lastIsBuiltInSample.value = pending.isBuiltInSample
+            _activeDocument.value = initialDoc
+            _activePageIndex.value = 0
+            navigateTo(AppScreen.Pipeline)
+            executePipeline(initialDoc, pending.isBuiltInSample, StageId.INGEST)
+        }
     }
 
     fun retryPipelineFrom(stageId: StageId) {
