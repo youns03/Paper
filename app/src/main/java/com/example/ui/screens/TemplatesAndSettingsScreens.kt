@@ -38,6 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.core.i18n.AppStrings
 import com.example.core.prefs.UserPrefs
@@ -153,6 +154,7 @@ fun SettingsScreen(
     onThemeChange: (ThemePreference) -> Unit,
     onDefaultModeChange: (ReconstructionMode) -> Unit,
     onBackendBaseUrlChange: suspend (String) -> Boolean = { false },
+    onBackendApiTokenChange: suspend (String) -> Boolean = { false },
     onTestBackendConnection: suspend () -> Boolean = { false },
     modifier: Modifier = Modifier
 ) {
@@ -185,7 +187,9 @@ fun SettingsScreen(
             item {
                 BackendSettingsCard(
                     currentBaseUrl = prefs.backendBaseUrl,
+                    currentApiToken = prefs.backendApiToken,
                     onSave = onBackendBaseUrlChange,
+                    onSaveToken = onBackendApiTokenChange,
                     onTest = onTestBackendConnection
                 )
             }
@@ -299,11 +303,14 @@ fun SettingsScreen(
 @Composable
 private fun BackendSettingsCard(
     currentBaseUrl: String,
+    currentApiToken: String,
     onSave: suspend (String) -> Boolean,
+    onSaveToken: suspend (String) -> Boolean,
     onTest: suspend () -> Boolean
 ) {
     val scope = rememberCoroutineScope()
     var text by remember(currentBaseUrl) { mutableStateOf(currentBaseUrl) }
+    var tokenText by remember(currentApiToken) { mutableStateOf(currentApiToken) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var isTesting by remember { mutableStateOf(false) }
     val normalized = normalizeBackendBaseUrl(text)
@@ -368,15 +375,54 @@ private fun BackendSettingsCard(
                             val ok = runCatching { onTest() }.getOrDefault(false)
                             isTesting = false
                             statusMessage = if (ok) {
-                                "الاتصال بالخادم ناجح (GET /health)."
+                                "الاتصال بالخادم ناجح (GET /health والتحقق من المصادقة)."
                             } else {
-                                "تعذّر الاتصال بالخادم. تحقق من العنوان ومن تشغيل الخدمة."
+                                "تعذّر الاتصال أو فشل التحقق من رمز الوصول. تحقق من العنوان والرمز وإعدادات الخادم."
                             }
                         }
                     },
                     enabled = !isTesting
                 ) {
                     Text(if (isTesting) "جارٍ الاختبار…" else "اختبار الاتصال")
+                }
+            }
+            Text(
+                text = "رمز الوصول Bearer — يُحفظ مشفرًا بمفتاح Android Keystore ولا يُضمّن داخل APK.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedTextField(
+                value = tokenText,
+                onValueChange = { tokenText = it; statusMessage = null },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Backend Bearer token") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation()
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            val saved = onSaveToken(tokenText)
+                            statusMessage = if (saved) {
+                                if (tokenText.isBlank()) "تم حذف رمز الوصول المحفوظ."
+                                else "تم حفظ رمز الوصول مشفرًا على هذا الجهاز."
+                            } else {
+                                "تعذّر حفظ رمز الوصول."
+                            }
+                        }
+                    },
+                    enabled = tokenText != currentApiToken
+                ) {
+                    Text("حفظ رمز الوصول")
+                }
+                if (currentApiToken.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = { tokenText = ""; statusMessage = null },
+                        enabled = tokenText.isNotBlank()
+                    ) {
+                        Text("مسح الرمز")
+                    }
                 }
             }
             if (statusMessage != null) {
