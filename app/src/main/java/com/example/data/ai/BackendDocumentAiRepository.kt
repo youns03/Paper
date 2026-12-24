@@ -55,6 +55,7 @@ data class BackendOcrProgress(
 class BackendDocumentAiRepository(
     private val baseUrlProvider: () -> String,
     private val apiServiceProvider: (String) -> PaperApiService = { url -> PaperApiFactory.create(url) },
+    private val apiTokenProvider: () -> String? = { null },
     private val pollIntervalMs: Long = 2_000L,
     private val maxPolls: Int = 600
 ) : DocumentAiRepository {
@@ -82,7 +83,11 @@ class BackendDocumentAiRepository(
         onProgress: (BackendOcrProgress) -> Unit = {}
     ): Map<Int, List<DocumentBlock>> {
         val baseUrl = baseUrlProvider()
-        val api = runCatching { apiServiceProvider(baseUrl) }.getOrElse { error ->
+        val api = runCatching {
+            val token = apiTokenProvider()
+            if (token.isNullOrBlank()) apiServiceProvider(baseUrl)
+            else PaperApiFactory.create(baseUrl, token)
+        }.getOrElse { error ->
             throw BackendApiException(
                 httpCode = null,
                 message = "تعذّر إنشاء اتصال بالخادم: ${error.message ?: "عنوان غير صالح"}",
