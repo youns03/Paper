@@ -47,7 +47,7 @@ interface PaperApiService {
     @POST("v1/documents/{documentId}/analysis-jobs")
     suspend fun analyzeDocument(
         @Path("documentId") documentId: String,
-        @Query("languages") languages: String = "ara,fra,eng"
+        @Query("languages") languages: String = "ara"
     ): BackendJob
 
     @GET("v1/jobs/{jobId}")
