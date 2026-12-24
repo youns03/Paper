@@ -185,6 +185,31 @@ def test_delete_document_removes_record_and_stored_file(tmp_path: Path) -> None:
     assert deleted_again.status_code == 404
 
 
+def test_delete_document_rejects_active_job_then_cascades_checkpoints(tmp_path: Path) -> None:
+    source = tmp_path / "active.pdf"
+    make_digital_pdf(source, "Active job deletion safety test.")
+    app = create_app(tmp_path / "server-data")
+    client = TestClient(app)
+
+    with source.open("rb") as pdf:
+        document = client.post(
+            "/v1/documents", files={"file": ("active.pdf", pdf, "application/pdf")}
+        ).json()
+
+    job_id = app.state.store.create_job(document["id"])
+    assert len(app.state.store.get_page_results(job_id)) == 1
+
+    blocked = client.delete(f"/v1/documents/{document['id']}")
+    assert blocked.status_code == 409, blocked.text
+    assert app.state.store.get_document(document["id"]) is not None
+
+    assert app.state.store.cancel_job(job_id)
+    deleted = client.delete(f"/v1/documents/{document['id']}")
+    assert deleted.status_code == 204, deleted.text
+    assert app.state.store.get_document(document["id"]) is None
+    assert app.state.store.get_page_results(job_id) == {}
+
+
 def test_api_token_protects_document_routes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("PAPER_API_TOKEN", "test-secret")
     client = TestClient(create_app(tmp_path / "server-data"))
