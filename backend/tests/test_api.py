@@ -1,5 +1,6 @@
 from io import BytesIO
 from pathlib import Path
+from io import BytesIO
 import shutil
 import time
 
@@ -206,6 +207,38 @@ def test_rejects_file_with_pdf_extension_but_invalid_content(tmp_path: Path) -> 
         files={"file": ("fake.pdf", b"not a PDF", "application/pdf")},
     )
     assert response.status_code == 415
+
+
+def test_png_upload_and_enhanced_page_attachment_are_validated_and_persisted(tmp_path: Path) -> None:
+    original_pdf = tmp_path / "one-page.pdf"
+    make_digital_pdf(original_pdf, "Enhanced page image attachment test.")
+    image_buffer = BytesIO()
+    Image.new("RGB", (320, 180), "white").save(image_buffer, format="PNG")
+    png_bytes = image_buffer.getvalue()
+
+    app = create_app(tmp_path / "server-data")
+    client = TestClient(app)
+    with original_pdf.open("rb") as pdf_file:
+        uploaded = client.post(
+            "/v1/documents",
+            files=[
+                ("file", ("one-page.pdf", pdf_file, "application/pdf")),
+                ("enhanced_pages", ("page_0.png", png_bytes, "image/png")),
+            ],
+        )
+    assert uploaded.status_code == 201, uploaded.text
+    page_images = app.state.store.get_enhanced_page_images(uploaded.json()["id"])
+    assert 0 in page_images
+    with Image.open(page_images[0]) as enhanced:
+        assert enhanced.size == (320, 180)
+
+    # Standalone PNG uploads use the same magic-byte validation path.
+    standalone = client.post(
+        "/v1/documents",
+        files={"file": ("scan.png", png_bytes, "image/png")},
+    )
+    assert standalone.status_code == 201, standalone.text
+    assert standalone.json()["page_count"] == 1
 
 
 def test_structure_requires_completed_analysis(tmp_path: Path) -> None:
