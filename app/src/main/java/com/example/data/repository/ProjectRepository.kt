@@ -25,6 +25,7 @@ import com.example.domain.model.ExportSettings
 import com.example.domain.model.ProcessingStageState
 import com.example.domain.model.ProjectDocument
 import com.example.domain.model.ProjectSummary
+import com.example.domain.model.PageType
 import com.example.domain.model.ReconstructionMode
 import com.example.domain.model.RewriteRequest
 import com.example.domain.model.RewriteResult
@@ -298,9 +299,21 @@ class ProjectRepository(
             } else if (backendRepo != null) {
                 updateStage(StageId.OCR_LAYOUT, StageStatus.RUNNING, 0.05f, "رفع المستند إلى خادم Paper للتحليل...")
                 try {
+                    val enhancedPageFiles = doc.pages
+                        .asSequence()
+                        .filter { page ->
+                            page.pageType == PageType.SCANNED_IMAGE || page.pageType == PageType.MIXED
+                        }
+                        .mapNotNull { page ->
+                            page.enhancedImagePath
+                                ?.takeIf { it.isNotBlank() && File(it).isFile }
+                                ?.let { page.pageIndex to File(it) }
+                        }
+                        .toMap()
                     val blocksByPage = backendRepo.analyzeDocument(
                         sourceFile = File(doc.originalFilePath),
-                        selectedLanguages = doc.metadata.detectedLanguages
+                        selectedLanguages = doc.metadata.detectedLanguages,
+                        enhancedPageFiles = enhancedPageFiles
                     ) { progress: BackendOcrProgress ->
                         updateStage(
                             StageId.OCR_LAYOUT,
