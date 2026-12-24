@@ -6,7 +6,7 @@ import json
 import os
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -739,30 +739,8 @@ def public_document(document: dict[str, Any]) -> dict[str, Any]:
 
 
 def create_app(data_dir: Path | None = None) -> FastAPI:
-    app = FastAPI(title="Paper Document API", version="0.1.0")
-    app.state.store = Store(data_dir or Path(os.getenv("PAPER_DATA_DIR", "./data")))
-
-    @app.middleware("http")
-    async def require_api_token(request: Request, call_next):
-        configured_token = os.getenv("PAPER_API_TOKEN", "").strip()
-        auth_required = os.getenv("PAPER_REQUIRE_AUTH", "0").lower() in {"1", "true", "yes"}
-        public_paths = {"/health", "/ready", "/docs", "/openapi.json", "/redoc"}
-        if request.url.path not in public_paths and (configured_token or auth_required):
-            if not configured_token:
-                return JSONResponse(
-                    status_code=500,
-                    content={"detail": "PAPER_API_TOKEN must be configured when authentication is required."},
-                )
-            authorization = request.headers.get("authorization", "")
-            scheme, _, presented = authorization.partition(" ")
-            if scheme.lower() != "bearer" or not hmac.compare_digest(presented, configured_token):
-                return JSONResponse(status_code=401, content={"detail": "Authentication required."})
-        return await call_next(request)
-
-    @app.on_event("startup")
-    async def start_durable_job_worker() -> None:
-        # Recover jobs claimed by a process that stopped unexpectedly. Completed
-        # page checkpoints remain intact and are skipped by analyze_document.
+    async def lifespan(app: FastAPI):
+        # Recover jobs left behind by the previous process before accepting work.
         app.state.store.recover_interrupted_jobs()
 
         async def run_queue() -> None:
@@ -793,17 +771,36 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                         error=f"Worker failed: {error}",
                     )
 
-        app.state.job_worker_task = asyncio.create_task(run_queue())
-
-    @app.on_event("shutdown")
-    async def stop_durable_job_worker() -> None:
-        task = getattr(app.state, "job_worker_task", None)
-        if task is not None:
-            task.cancel()
+        worker = asyncio.create_task(run_queue(), name="paper-sqlite-job-worker")
+        app.state.job_worker_task = worker
+        try:
+            yield
+        finally:
+            worker.cancel()
             try:
-                await task
+                await worker
             except asyncio.CancelledError:
                 pass
+
+    app = FastAPI(title="Paper Document API", version="0.1.0", lifespan=lifespan)
+    app.state.store = Store(data_dir or Path(os.getenv("PAPER_DATA_DIR", "./data")))
+
+    @app.middleware("http")
+    async def require_api_token(request: Request, call_next):
+        configured_token = os.getenv("PAPER_API_TOKEN", "").strip()
+        auth_required = os.getenv("PAPER_REQUIRE_AUTH", "0").lower() in {"1", "true", "yes"}
+        public_paths = {"/health", "/ready", "/docs", "/openapi.json", "/redoc"}
+        if request.url.path not in public_paths and (configured_token or auth_required):
+            if not configured_token:
+                return JSONResponse(
+                    status_code=500,
+                    content={"detail": "PAPER_API_TOKEN must be configured when authentication is required."},
+                )
+            authorization = request.headers.get("authorization", "")
+            scheme, _, presented = authorization.partition(" ")
+            if scheme.lower() != "bearer" or not hmac.compare_digest(presented, configured_token):
+                return JSONResponse(status_code=401, content={"detail": "Authentication required."})
+        return await call_next(request)
 
     @app.get("/health")
     def health() -> dict[str, str]:
