@@ -11,7 +11,7 @@ python -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
 export PAPER_API_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
-export PAPER_REQUIRE_AUTH=1
+export PAPER_REQUIRE_AUTH=1  # also the secure default; set 0 only for isolated local development
 export PAPER_DATA_DIR=./data
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
