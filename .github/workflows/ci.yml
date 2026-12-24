@@ -78,7 +78,7 @@ jobs:
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/paper-ci-validation.jks
           STORE_PASSWORD: ci-validation-store-password
-          KEY_PASSWORD: ci-validation-key-password
+          KEY_PASSWORD: ci-validation-store-password
         run: |
           keytool -genkeypair -v -keystore "$KEYSTORE_PATH" -alias upload \
             -keyalg RSA -keysize 2048 -validity 3650 \
@@ -88,5 +88,5 @@ jobs:
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/paper-ci-validation.jks
           STORE_PASSWORD: ci-validation-store-password
-          KEY_PASSWORD: ci-validation-key-password
+          KEY_PASSWORD: ci-validation-store-password
         run: ./gradlew :app:assembleRelease --stacktrace
