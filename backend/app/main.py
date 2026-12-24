@@ -556,7 +556,15 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                     text_blocks = extract_digital_pdf_page_blocks(
                         page, index, width, height, requested_languages
                     )
-                    if sum(len(block["text"]) for block in text_blocks) < 12:
+                    extracted_characters = sum(len(block.get("text", "")) for block in text_blocks)
+                    extracted_characters += sum(
+                        len(cell)
+                        for block in text_blocks
+                        for row in (block.get("table_data") or {}).get("rows", [])
+                        for cell in row
+                    )
+                    has_native_table = any(block["type"] == "table" for block in text_blocks)
+                    if extracted_characters < 12 and not has_native_table:
                         pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
                         image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
                         text_blocks = ocr_image(image, index, requested_languages)
