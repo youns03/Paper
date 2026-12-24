@@ -331,7 +331,13 @@ class ProjectRepository(
                     val enhancedPageFiles = doc.pages
                         .asSequence()
                         .filter { page ->
-                            page.pageType == PageType.SCANNED_IMAGE || page.pageType == PageType.MIXED
+                            page.pageType in setOf(
+                                PageType.SCANNED_IMAGE,
+                                PageType.MIXED,
+                                PageType.TABLE_HEAVY,
+                                PageType.DIAGRAM_CHART,
+                                PageType.MULTI_COLUMN
+                            )
                         }
                         .mapNotNull { page ->
                             page.enhancedImagePath
