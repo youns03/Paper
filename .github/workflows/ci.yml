@@ -78,6 +78,13 @@ jobs:
             echo "Gradle attempt $attempt failed; retrying in 20s..."
             sleep 20
           done
+      - name: Upload debug APK for device acceptance testing
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
       - name: Create ephemeral release keystore (validation only)
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/paper-ci-validation.jks
