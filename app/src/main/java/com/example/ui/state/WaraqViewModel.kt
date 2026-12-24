@@ -33,6 +33,7 @@ import com.example.domain.model.TemplateId
 import com.example.domain.model.TextDirection
 import com.example.domain.model.ThemePreference
 import com.example.domain.model.defaultStages
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -297,17 +298,26 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     private fun executePipeline(doc: ProjectDocument, isBuiltInSample: Boolean, startFrom: StageId) {
         viewModelScope.launch {
             _isProcessing.value = true
-            val result = repo.runPipeline(doc, isBuiltInSample, startFrom) { progressDoc ->
-                _activeDocument.value = progressDoc
+            try {
+                val result = repo.runPipeline(doc, isBuiltInSample, startFrom) { progressDoc ->
+                    _activeDocument.value = progressDoc
+                }
+                _activeDocument.value = result
+                _qualityIssues.value = QualityEngine.analyzeDocument(result)
+                _selectedBlockId.value = result.pages.firstOrNull()?.blocks?.firstOrNull()?.id
+                undoStack.clear()
+                redoStack.clear()
+                syncUndoFlags()
+                observeProjectVersions(result.id)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _bannerMessage.value = error.localizedMessage
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "تعذّرت معالجة المستند. يمكنك إعادة المحاولة من المرحلة المتوقفة."
+            } finally {
+                _isProcessing.value = false
             }
-            _activeDocument.value = result
-            _qualityIssues.value = QualityEngine.analyzeDocument(result)
-            _selectedBlockId.value = result.pages.firstOrNull()?.blocks?.firstOrNull()?.id
-            undoStack.clear()
-            redoStack.clear()
-            syncUndoFlags()
-            observeProjectVersions(result.id)
-            _isProcessing.value = false
         }
     }
 
@@ -593,20 +603,28 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isRewriting.value = true
             _rewriteResult.value = null
-            val result = repo.rewriteText(
-                RewriteRequest(
-                    originalText = text,
-                    mode = mode,
-                    sourceLanguage = sourceLang,
-                    targetLanguage = targetLang,
-                    audience = audience,
-                    formalityLevel = formality,
-                    lengthPreference = "balanced",
-                    protectedTerms = protectedTermsCsv.split(",", "،").map { it.trim() }.filter { it.isNotEmpty() }
+            try {
+                _rewriteResult.value = repo.rewriteText(
+                    RewriteRequest(
+                        originalText = text,
+                        mode = mode,
+                        sourceLanguage = sourceLang,
+                        targetLanguage = targetLang,
+                        audience = audience,
+                        formalityLevel = formality,
+                        lengthPreference = "balanced",
+                        protectedTerms = protectedTermsCsv.split(",", "،").map { it.trim() }.filter { it.isNotEmpty() }
+                    )
                 )
-            )
-            _rewriteResult.value = result
-            _isRewriting.value = false
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _bannerMessage.value = error.localizedMessage
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "تعذّرت إعادة الصياغة عبر Gemini. تحقق من الاتصال والحصة ثم أعد المحاولة."
+            } finally {
+                _isRewriting.value = false
+            }
         }
     }
 
