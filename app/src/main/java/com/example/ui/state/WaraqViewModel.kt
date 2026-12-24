@@ -6,7 +6,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.prefs.UserPreferencesRepository
 import com.example.core.prefs.UserPrefs
-import com.example.data.ai.BackendDocumentAiRepository
+import com.example.data.ai.GeminiDocumentAiRepository
+import com.example.data.ai.GeminiConnectionResult
 import com.example.data.local.AppDatabase
 import com.example.data.pdf.PdfInspectionResult
 import com.example.data.quality.QualityEngine
@@ -66,12 +67,9 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     private val prefsRepo = UserPreferencesRepository(application)
     private val db = AppDatabase.getInstance(application)
     @Volatile
-    private var currentBackendBaseUrl: String = com.example.core.prefs.DEFAULT_BACKEND_BASE_URL
-    @Volatile
-    private var currentBackendApiToken: String? = null
-    private val aiRepo = BackendDocumentAiRepository(
-        baseUrlProvider = { currentBackendBaseUrl },
-        apiTokenProvider = { currentBackendApiToken }
+    private var currentGeminiApiKey: String = ""
+    private val aiRepo = GeminiDocumentAiRepository(
+        apiKeyProvider = { currentGeminiApiKey }
     )
     private val repo = ProjectRepository(application, db.projectDao(), aiRepo)
 
@@ -87,8 +85,7 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             prefsRepo.prefsFlow.collect { prefs ->
-                currentBackendBaseUrl = prefs.backendBaseUrl
-                currentBackendApiToken = prefs.backendApiToken.takeIf { it.isNotBlank() }
+                currentGeminiApiKey = prefs.geminiApiKey
             }
         }
     }
@@ -189,36 +186,16 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { prefsRepo.setDefaultTemplate(templateId) }
     }
 
-    /**
-     * Saves a validated backend base URL.
-     * @return true when the URL passed validation and was stored.
-     */
-    suspend fun setBackendBaseUrl(rawUrl: String): Boolean =
-        prefsRepo.setBackendBaseUrl(rawUrl)
-
-    /** Stores or clears the backend Bearer token using Android Keystore encryption. */
-    suspend fun setBackendApiToken(rawToken: String): Boolean =
-        prefsRepo.setBackendApiToken(rawToken)
-
-    /**
-     * Probes `GET /health` on the currently configured backend.
-     * @return true when the backend answered with status "ok".
-     */
-    suspend fun testBackendConnection(): Boolean {
-        val prefs = prefsRepo.prefsFlow.first()
-        if (prefs.backendBaseUrl.isBlank() || prefs.backendApiToken.isBlank()) return false
-        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            kotlinx.coroutines.withTimeoutOrNull(8_000L) {
-                runCatching {
-                    val api = com.example.data.remote.PaperApiFactory.create(
-                        prefs.backendBaseUrl,
-                        prefs.backendApiToken
-                    )
-                    api.health().status == "ok" && api.session().authenticated
-                }.getOrDefault(false)
-            } ?: false
-        }
+    /** Saves the Gemini key using Android Keystore-backed encryption. */
+    suspend fun setGeminiApiKey(rawKey: String): Boolean {
+        val saved = prefsRepo.setGeminiApiKey(rawKey)
+        if (saved) currentGeminiApiKey = rawKey.trim()
+        return saved
     }
+
+    /** Tests the exact key currently entered in Settings with a real Gemini request. */
+    suspend fun testGeminiConnection(candidateKey: String): GeminiConnectionResult =
+        aiRepo.testConnection(candidateKey)
 
     fun onPdfPicked(uri: Uri) {
         viewModelScope.launch {
@@ -280,10 +257,8 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            _bannerMessage.value = "جارٍ التحقق من خادم OCR قبل بدء المعالجة..."
-            if (!testBackendConnection()) {
-                _bannerMessage.value =
-                    "لم يبدأ التحليل لأن خادم Paper غير متصل أو لم تتم تهيئته. افتح الإعدادات وأدخل عنوان خادم FastAPI القابل للوصول ورمز PAPER_API_TOKEN. على الهاتف الحقيقي لا تستخدم 10.0.2.2؛ هذا العنوان للمحاكي فقط."
+            if (currentGeminiApiKey.isBlank()) {
+                _bannerMessage.value = "أضف مفتاح Gemini واختبره من الإعدادات قبل بدء OCR."
                 navigateTo(AppScreen.Settings)
                 return@launch
             }
