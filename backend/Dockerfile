@@ -3,7 +3,7 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PAPER_DATA_DIR=/var/lib/paper \
-    PAPER_OCR_LANGUAGES=ara+fra+eng \
+    PAPER_OCR_LANGUAGES=ara \
     PAPER_REQUIRE_AUTH=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
