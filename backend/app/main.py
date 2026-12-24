@@ -65,7 +65,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY,
                     document_id TEXT NOT NULL,
-                    languages TEXT NOT NULL DEFAULT 'ara,fra,eng',
+                    languages TEXT NOT NULL DEFAULT 'ara',
                     status TEXT NOT NULL,
                     progress REAL NOT NULL,
                     stage TEXT NOT NULL,
@@ -104,7 +104,7 @@ class Store:
             )
             columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)").fetchall()}
             if "languages" not in columns:
-                db.execute("ALTER TABLE jobs ADD COLUMN languages TEXT NOT NULL DEFAULT 'ara,fra,eng'")
+                db.execute("ALTER TABLE jobs ADD COLUMN languages TEXT NOT NULL DEFAULT 'ara'")
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -1129,14 +1129,14 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         return job
 
     @app.post("/jobs/{job_id}/retry", status_code=202)
-    def retry_job(job_id: str, languages: str = "ara,fra,eng") -> dict[str, Any]:
+    def retry_job(job_id: str, languages: str = "ara") -> dict[str, Any]:
         job = app.state.store.get_job(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Job not found.")
         if job["status"] not in {"failed", "completed_with_errors"}:
             raise HTTPException(status_code=409, detail="Only failed jobs can be retried.")
         requested = [part.strip().lower() for part in languages.split(",") if part.strip().lower() in SUPPORTED_OCR_LANGUAGES]
-        requested = requested[:3] or ["ara", "fra", "eng"]
+        requested = requested[:3] or ["ara"]
         app.state.store.set_job_languages(job_id, requested)
         app.state.store.update_job(job_id, status="queued", progress=0, stage="queued", error=None, result=None)
         return app.state.store.get_job(job_id) or job
