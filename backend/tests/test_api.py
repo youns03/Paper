@@ -2,8 +2,9 @@ from pathlib import Path
 import shutil
 import time
 
-import fitz
 import pytest
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
 from PIL import Image, ImageDraw, ImageFont
 from fastapi.testclient import TestClient
 
@@ -11,11 +12,11 @@ from app.main import analyze_document, create_app, detect_language, ocr_image
 
 
 def make_digital_pdf(path: Path, text: str) -> None:
-    pdf = fitz.open()
-    page = pdf.new_page(width=595, height=842)
-    page.insert_text((72, 100), text, fontsize=14)
-    pdf.save(path)
-    pdf.close()
+    page_width, page_height = A4
+    pdf = canvas.Canvas(str(path), pagesize=A4)
+    pdf.setFont("Helvetica", 14)
+    pdf.drawString(72, page_height - 100, text)
+    pdf.save()
 
 
 def wait_for_job(client: TestClient, job_id: str, timeout_seconds: float = 15.0) -> dict:
@@ -68,25 +69,24 @@ def test_upload_analyze_and_fetch_real_pdf_text(tmp_path: Path) -> None:
 
 def test_extracts_editable_table_from_digital_pdf(tmp_path: Path) -> None:
     source = tmp_path / "table.pdf"
-    pdf = fitz.open()
-    page = pdf.new_page(width=595, height=842)
+    page_width, page_height = A4
+    pdf = canvas.Canvas(str(source), pagesize=A4)
 
     verticals = [60, 260, 460]
     horizontals = [120, 160, 200, 240]
-    page.draw_rect(fitz.Rect(verticals[0], horizontals[0], verticals[-1], horizontals[-1]), width=1)
-    for x in verticals[1:-1]:
-        page.draw_line((x, horizontals[0]), (x, horizontals[-1]), color=(0, 0, 0), width=1)
-    for y in horizontals[1:-1]:
-        page.draw_line((verticals[0], y), (verticals[-1], y), color=(0, 0, 0), width=1)
+    for x in verticals:
+        pdf.line(x, page_height - horizontals[0], x, page_height - horizontals[-1])
+    for y in horizontals:
+        pdf.line(verticals[0], page_height - y, verticals[-1], page_height - y)
 
-    page.insert_text((80, 145), "Item", fontsize=12)
-    page.insert_text((280, 145), "Amount", fontsize=12)
-    page.insert_text((80, 185), "Paper", fontsize=12)
-    page.insert_text((280, 185), "125", fontsize=12)
-    page.insert_text((80, 225), "Service", fontsize=12)
-    page.insert_text((280, 225), "250", fontsize=12)
-    pdf.save(source)
-    pdf.close()
+    pdf.setFont("Helvetica", 12)
+    pdf.drawString(80, page_height - 145, "Item")
+    pdf.drawString(280, page_height - 145, "Amount")
+    pdf.drawString(80, page_height - 185, "Paper")
+    pdf.drawString(280, page_height - 185, "125")
+    pdf.drawString(80, page_height - 225, "Service")
+    pdf.drawString(280, page_height - 225, "250")
+    pdf.save()
 
     with TestClient(create_app(tmp_path / "server-data")) as client:
         with source.open("rb") as pdf_file:
@@ -227,13 +227,14 @@ def test_api_token_protects_document_routes(monkeypatch: pytest.MonkeyPatch, tmp
 
 def test_worker_recovery_reuses_completed_page_checkpoint(tmp_path: Path) -> None:
     source = tmp_path / "restart.pdf"
-    pdf = fitz.open()
-    first = pdf.new_page(width=595, height=842)
-    first.insert_text((72, 100), "First page saved checkpoint.", fontsize=14)
-    second = pdf.new_page(width=595, height=842)
-    second.insert_text((72, 100), "Second page must be processed after restart.", fontsize=14)
-    pdf.save(source)
-    pdf.close()
+    page_width, page_height = A4
+    pdf = canvas.Canvas(str(source), pagesize=A4)
+    pdf.setFont("Helvetica", 14)
+    pdf.drawString(72, page_height - 100, "First page saved checkpoint.")
+    pdf.showPage()
+    pdf.setFont("Helvetica", 14)
+    pdf.drawString(72, page_height - 100, "Second page must be processed after restart.")
+    pdf.save()
 
     app = create_app(tmp_path / "server-data")
     client = TestClient(app)
