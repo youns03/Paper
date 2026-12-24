@@ -20,7 +20,18 @@ Do not commit a real API token. In production, inject it from a secret manager, 
 
 ## Docker
 
-From this directory:
+Recommended single-instance deployment (binds to localhost, requires a token, persists data, runs as non-root):
+
+```bash
+cp .env.example .env
+# Replace PAPER_API_TOKEN with: python -c 'import secrets; print(secrets.token_urlsafe(48))'
+docker compose up -d --build
+docker compose logs -f
+```
+
+The Compose profile is not a substitute for a public HTTPS reverse proxy, external rate limiting, backup policy, monitoring, and a multi-user identity layer.
+
+Manual Docker run (from this directory):
 
 ```bash
 docker build -t paper-document-api .
@@ -61,7 +72,7 @@ Cancellation is cooperative. If a Tesseract call is already in progress, that ca
 
 ### Digital PDFs
 
-- pdfplumber and pypdfium2 extracts text lines and normalized bounding boxes.
+- pdfplumber extracts text lines and normalized bounding boxes; pypdfium2 renders pages that need OCR.
 - pdfplumber's `Page.find_tables()` extracts tables whose grid/borders are detectable in a digital PDF. The API returns type=table and table_data.rows, has_header_row, and is_rtl.
 - Text lines overlapping a detected table are excluded from the regular paragraph list to avoid duplicating table contents.
 
@@ -105,7 +116,7 @@ Tests cover real digital PDF extraction, file validation, API versioning, token 
 ## Licenses
 
 - FastAPI, Starlette, Uvicorn, python-multipart, httpx, pytest — MIT/BSD (see package notices).
-- pdfplumber and pypdfium2 — AGPL-3.0 or commercial dual license. Resolve this before distributing a closed-source product.
+- pdfplumber — MIT; pdfminer.six — MIT; pypdfium2 — Apache-2.0 / BSD-3-Clause. Include the license notices shipped with the selected PDFium wheel and its bundled dependencies.
 - Pillow — HPND / Pillow License.
 - pytesseract — BSD-3-Clause.
 - Tesseract and ara/fra/eng trained data — Apache-2.0.
