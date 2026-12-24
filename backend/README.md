@@ -20,7 +20,7 @@ Do not commit a real API token. In production, inject it from a secret manager, 
 
 ## Docker
 
-Recommended single-instance deployment (binds to localhost, requires a token, persists data, runs as non-root):
+Recommended single-instance deployment (binds to localhost by default, requires a token, persists data, runs as non-root):
 
 ```bash
 cp .env.example .env
@@ -29,7 +29,7 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
-The Compose profile is not a substitute for a public HTTPS reverse proxy, external rate limiting, backup policy, monitoring, and a multi-user identity layer.
+For an Android phone on the same trusted private LAN, set PAPER_BIND_HOST=0.0.0.0 in .env and allow the port only on that LAN. Keep the shared Bearer token configured. Do not expose this port directly to the public internet. The Compose profile is not a substitute for a public HTTPS reverse proxy, external rate limiting, backup policy, monitoring, and a multi-user identity layer.
 
 Manual Docker run (from this directory):
 
@@ -108,6 +108,7 @@ Before exposing the service publicly, add/configure:
 ## Tests
 
 ```bash
+pip install -r requirements-dev.txt
 pytest -q
 ```
 
