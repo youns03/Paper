@@ -67,7 +67,8 @@ data class BackendStructure(
     @Json(name = "document_id") val documentId: String = "",
     @Json(name = "source_filename") val sourceFilename: String = "",
     @Json(name = "page_count") val pageCount: Int = 0,
-    val pages: List<BackendPage> = emptyList()
+    val pages: List<BackendPage> = emptyList(),
+    @Json(name = "pages_paged") val pagesPaged: Boolean = false
 )
 
 @JsonClass(generateAdapter = true)
