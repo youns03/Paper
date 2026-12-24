@@ -63,6 +63,18 @@ interface PaperApiService {
         @Path("documentId") documentId: String
     ): BackendStructure
 
+    /** Small manifest for large PDFs; page payloads are fetched independently. */
+    @GET("v1/documents/{documentId}/structure/manifest")
+    suspend fun getStructureManifest(
+        @Path("documentId") documentId: String
+    ): BackendStructure
+
+    @GET("v1/documents/{documentId}/pages/{pageIndex}")
+    suspend fun getStructurePage(
+        @Path("documentId") documentId: String,
+        @Path("pageIndex") pageIndex: Int
+    ): BackendPage
+
     @POST("v1/jobs/{jobId}/cancel")
     suspend fun cancelJob(@Path("jobId") jobId: String): BackendJob
 }
