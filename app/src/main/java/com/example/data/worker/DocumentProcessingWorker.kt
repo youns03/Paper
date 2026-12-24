@@ -44,6 +44,41 @@ class DocumentProcessingWorker(
         const val KEY_PROGRESS_FRACTION = "progress_fraction"
 
         const val TAG = "paper-document-processing"
+        private const val MAX_TRANSIENT_RETRIES = 8
+
+        internal fun isRetryableFailure(message: String): Boolean {
+            val normalized = message.lowercase()
+            val permanent = listOf(
+                "تم بلوغ حصة gemini",
+                "مفتاح gemini غير صالح",
+                "لا يملك صلاحية",
+                "رفض gemini الطلب (400)",
+                "النموذج المطلوب غير متاح",
+                "invalid api key",
+                "permission denied",
+                "daily quota"
+            )
+            if (permanent.any { normalized.contains(it) }) return false
+
+            val transient = listOf(
+                "تعذّر الوصول إلى gemini",
+                "انتهت مهلة الاتصال",
+                "طلبات gemini كثيرة",
+                "خدمة gemini مشغولة",
+                "temporarily unavailable",
+                "unable to resolve host",
+                "sockettimeout",
+                "socketexception",
+                "connectexception",
+                "timed out",
+                "http 429",
+                "http 500",
+                "http 502",
+                "http 503",
+                "http 504"
+            )
+            return transient.any { normalized.contains(it) }
+        }
         private const val CHANNEL_ID = "paper_document_processing"
         private const val NOTIFICATION_ID_BASE = 4300
 
@@ -106,12 +141,13 @@ class DocumentProcessingWorker(
 
             val failedStage = result.stages.firstOrNull { it.status == StageStatus.FAILED }
             if (failedStage != null) {
-                Result.failure(
-                    workDataOf(
-                        KEY_ERROR to (failedStage.errorDetail?.takeIf { it.isNotBlank() }
-                            ?: failedStage.message.ifBlank { "فشلت معالجة المستند." })
-                    )
-                )
+                val failureMessage = failedStage.errorDetail?.takeIf { it.isNotBlank() }
+                    ?: failedStage.message.ifBlank { "فشلت معالجة المستند." }
+                if (runAttemptCount < MAX_TRANSIENT_RETRIES && isRetryableFailure(failureMessage)) {
+                    Result.retry()
+                } else {
+                    Result.failure(workDataOf(KEY_ERROR to failureMessage))
+                }
             } else {
                 Result.success(
                     workDataOf(
@@ -168,6 +204,13 @@ class DocumentProcessingWorker(
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .addAction(
+                NotificationCompat.Action(
+                    android.R.drawable.ic_menu_close_clear_cancel,
+                    "إيقاف",
+                    androidx.work.WorkManager.getInstance(applicationContext).createCancelPendingIntent(id)
+                )
+            )
             .build()
         val notificationId = NOTIFICATION_ID_BASE + (projectId.hashCode().and(0x3FFF))
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

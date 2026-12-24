@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.work.BackoffPolicy
+import androidx.work.Constraints
+import androidx.work.NetworkType
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
@@ -335,6 +337,11 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
                             DocumentProcessingWorker.KEY_START_STAGE to startFrom.name,
                             DocumentProcessingWorker.KEY_FORCE_START_STAGE to forceStartStage
                         )
+                    )
+                    .setConstraints(
+                        Constraints.Builder()
+                            .setRequiredNetworkType(NetworkType.CONNECTED)
+                            .build()
                     )
                     .addTag(DocumentProcessingWorker.TAG)
                     .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
