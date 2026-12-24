@@ -703,6 +703,7 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                 try:
                     for index, page in enumerate(pdf.pages):
                         if store.is_job_cancelled(job_id):
+                            page.close()
                             return
                         checkpoint = store.get_page_result(job_id, index)
                         if checkpoint and checkpoint["status"] == "completed" and checkpoint.get("result"):
