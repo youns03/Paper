@@ -55,7 +55,7 @@ data class PendingImport(
     val projectId: String,
     val inspection: PdfInspectionResult,
     val isBuiltInSample: Boolean,
-    val selectedLanguages: Set<String> = setOf("ar", "fr"),
+    val selectedLanguages: Set<String> = setOf("ar", "fr", "en"),
     val reconstructionMode: ReconstructionMode = ReconstructionMode.HYBRID_MODERN,
     val templateId: TemplateId = TemplateId.MODERN_PRO,
     val enhancement: EnhancementOptions = EnhancementOptions()
@@ -224,7 +224,7 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
                 projectId = id,
                 inspection = inspection,
                 isBuiltInSample = false,
-                selectedLanguages = setOf(userPrefs.value.language.code),
+                selectedLanguages = setOf("ar", "fr", "en"),
                 reconstructionMode = userPrefs.value.defaultMode,
                 templateId = userPrefs.value.defaultTemplate
             )
@@ -241,7 +241,7 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
                 projectId = id,
                 inspection = inspection,
                 isBuiltInSample = false,
-                selectedLanguages = setOf(userPrefs.value.language.code),
+                selectedLanguages = setOf("ar", "fr", "en"),
                 reconstructionMode = userPrefs.value.defaultMode,
                 templateId = userPrefs.value.defaultTemplate
             )
@@ -257,7 +257,7 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
                 projectId = id,
                 inspection = inspection,
                 isBuiltInSample = true,
-                selectedLanguages = setOf("ar", "fr"),
+                selectedLanguages = setOf("ar", "fr", "en"),
                 reconstructionMode = userPrefs.value.defaultMode,
                 templateId = userPrefs.value.defaultTemplate
             )
