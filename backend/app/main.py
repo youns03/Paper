@@ -1193,6 +1193,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         if document is None:
             raise HTTPException(status_code=404, detail="Document not found.")
         Path(document["path"]).unlink(missing_ok=True)
+        for image_path in document.get("enhanced_page_paths", []):
+            Path(image_path).unlink(missing_ok=True)
+        shutil.rmtree(app.state.store.enhanced_page_dir(document_id), ignore_errors=True)
         return Response(status_code=204)
 
     # Versioned aliases are the supported contract for new clients. Legacy routes
