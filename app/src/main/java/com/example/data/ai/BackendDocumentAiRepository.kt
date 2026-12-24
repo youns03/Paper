@@ -57,7 +57,9 @@ class BackendDocumentAiRepository(
     private val apiServiceProvider: (String) -> PaperApiService = { url -> PaperApiFactory.create(url) },
     private val apiTokenProvider: () -> String? = { null },
     private val pollIntervalMs: Long = 2_000L,
-    private val maxPolls: Int = 600
+    private val maxPolls: Int = 600,
+    private val authenticatedApiServiceProvider: (String, String) -> PaperApiService =
+        { url, token -> PaperApiFactory.create(url, token) }
 ) : DocumentAiRepository {
 
     // Cached structure per source file path, fetched once per pipeline run.
@@ -86,7 +88,7 @@ class BackendDocumentAiRepository(
         val api = runCatching {
             val token = apiTokenProvider()
             if (token.isNullOrBlank()) apiServiceProvider(baseUrl)
-            else PaperApiFactory.create(baseUrl, token)
+            else authenticatedApiServiceProvider(baseUrl, token)
         }.getOrElse { error ->
             throw BackendApiException(
                 httpCode = null,
