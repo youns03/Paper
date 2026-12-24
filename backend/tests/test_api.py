@@ -8,7 +8,7 @@ from reportlab.pdfgen import canvas
 from PIL import Image, ImageDraw, ImageFont
 from fastapi.testclient import TestClient
 
-from app.main import analyze_document, create_app, detect_language, ocr_image
+from app.main import analyze_document, create_app, detect_direction, detect_language, ocr_image
 
 
 @pytest.fixture(autouse=True)
@@ -45,6 +45,12 @@ def test_language_detection_avoids_guessing_ambiguous_latin_text() -> None:
     assert detect_language("Hello world", ["eng"]) == "en"
     assert detect_language("Bonjour", ["fra"]) == "fr"
     assert detect_language("Hello world", requested) == "und"
+
+
+def test_bidirectional_direction_uses_first_strong_character_for_mixed_lines() -> None:
+    assert detect_direction("رقم الملف: AB-2026") == "rtl"
+    assert detect_direction("Invoice رقم 23") == "ltr"
+    assert detect_direction("«مرحبا»") == "rtl"
 
 
 def test_upload_analyze_and_fetch_real_pdf_text(tmp_path: Path) -> None:
