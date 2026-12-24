@@ -43,28 +43,27 @@ def test_upload_analyze_and_fetch_real_pdf_text(tmp_path: Path) -> None:
     source = tmp_path / "sample.pdf"
     expected = "A real digital paragraph for extraction 2026."
     make_digital_pdf(source, expected)
-    client = TestClient(create_app(tmp_path / "server-data"))
 
-    with source.open("rb") as pdf:
-        response = client.post("/documents", files={"file": ("sample.pdf", pdf, "application/pdf")})
-    assert response.status_code == 201, response.text
-    document = response.json()
-    assert document["page_count"] == 1
+    with TestClient(create_app(tmp_path / "server-data")) as client:
+        with source.open("rb") as pdf:
+            response = client.post("/documents", files={"file": ("sample.pdf", pdf, "application/pdf")})
+        assert response.status_code == 201, response.text
+        document = response.json()
+        assert document["page_count"] == 1
 
-    started = client.post(f"/documents/{document['id']}/analyze")
-    assert started.status_code == 202, started.text
-    job_id = started.json()["id"]
-    job = wait_for_job(client, job_id)
-    assert job["status"] == "completed"
-    assert job["progress"] == 1.0
+        started = client.post(f"/documents/{document['id']}/analyze")
+        assert started.status_code == 202, started.text
+        job_id = started.json()["id"]
+        job = wait_for_job(client, job_id)
+        assert job["status"] == "completed"
+        assert job["progress"] == 1.0
 
-    structure_response = client.get(f"/documents/{document['id']}/structure")
-    assert structure_response.status_code == 200, structure_response.text
-    structure = structure_response.json()
-    blocks = structure["pages"][0]["blocks"]
-    assert any(block["text"] == expected for block in blocks)
-    assert all(block["source"] == "digital_pdf_text" for block in blocks)
-    assert not any("placeholder" in block["text"].lower() for block in blocks)
+        structure_response = client.get(f"/documents/{document['id']}/structure")
+        assert structure_response.status_code == 200, structure_response.text
+        blocks = structure_response.json()["pages"][0]["blocks"]
+        assert any(block["text"] == expected for block in blocks)
+        assert all(block["source"] == "digital_pdf_text" for block in blocks)
+        assert not any("placeholder" in block["text"].lower() for block in blocks)
 
 
 def test_extracts_editable_table_from_digital_pdf(tmp_path: Path) -> None:
@@ -86,28 +85,28 @@ def test_extracts_editable_table_from_digital_pdf(tmp_path: Path) -> None:
     pdf.save(source)
     pdf.close()
 
-    client = TestClient(create_app(tmp_path / "server-data"))
-    with source.open("rb") as pdf_file:
-        uploaded = client.post(
-            "/v1/documents",
-            files={"file": ("table.pdf", pdf_file, "application/pdf")},
-        )
-    assert uploaded.status_code == 201, uploaded.text
+    with TestClient(create_app(tmp_path / "server-data")) as client:
+        with source.open("rb") as pdf_file:
+            uploaded = client.post(
+                "/v1/documents",
+                files={"file": ("table.pdf", pdf_file, "application/pdf")},
+            )
+        assert uploaded.status_code == 201, uploaded.text
 
-    document_id = uploaded.json()["id"]
-    job = client.post(f"/v1/documents/{document_id}/analysis-jobs").json()
-    completed = wait_for_job(client, job["id"])
-    assert completed["status"] == "completed", completed
+        document_id = uploaded.json()["id"]
+        job = client.post(f"/v1/documents/{document_id}/analysis-jobs").json()
+        completed = wait_for_job(client, job["id"])
+        assert completed["status"] == "completed", completed
 
-    structure = client.get(f"/v1/documents/{document_id}/structure").json()
-    blocks = structure["pages"][0]["blocks"]
-    tables = [block for block in blocks if block["type"] == "table"]
-    assert len(tables) == 1, blocks
-    assert tables[0]["source"] == "digital_pdf_table"
-    assert tables[0]["table_data"]["rows"] == [
-        ["Item", "Amount"],
-        ["Paper", "125"],
-    ]
+        structure = client.get(f"/v1/documents/{document_id}/structure").json()
+        blocks = structure["pages"][0]["blocks"]
+        tables = [block for block in blocks if block["type"] == "table"]
+        assert len(tables) == 1, blocks
+        assert tables[0]["source"] == "digital_pdf_table"
+        assert tables[0]["table_data"]["rows"] == [
+            ["Item", "Amount"],
+            ["Paper", "125"],
+        ]
 
 
 def test_rejects_file_with_pdf_extension_but_invalid_content(tmp_path: Path) -> None:
@@ -134,32 +133,31 @@ def test_versioned_contract_and_cancelled_job(tmp_path: Path) -> None:
     source = tmp_path / "versioned.pdf"
     make_digital_pdf(source, "Versioned API contract verification.")
     app = create_app(tmp_path / "server-data")
-    client = TestClient(app)
-    assert client.get("/ready").json() == {"status": "ready", "database": "ok"}
 
-    with source.open("rb") as pdf:
-        response = client.post(
-            "/v1/documents", files={"file": ("versioned.pdf", pdf, "application/pdf")}
-        )
-    assert response.status_code == 201, response.text
-    document = response.json()
-    analyzed = client.post(f"/v1/documents/{document['id']}/analysis-jobs")
-    assert analyzed.status_code == 202, analyzed.text
-    job_id = analyzed.json()["id"]
-    job = wait_for_job(client, job_id)
-    assert job["status"] == "completed"
-    structure = client.get(f"/v1/documents/{document['id']}/structure")
-    assert structure.status_code == 200
-    assert structure.json()["schema_version"] == "1.0"
+    with TestClient(app) as client:
+        assert client.get("/ready").json() == {"status": "ready", "database": "ok"}
 
-    # A second job can be cancelled before a worker starts it.
-    store = app.state.store
-    job_id = store.create_job(document["id"])
+        with source.open("rb") as pdf:
+            response = client.post(
+                "/v1/documents", files={"file": ("versioned.pdf", pdf, "application/pdf")}
+            )
+        assert response.status_code == 201, response.text
+        document = response.json()
+        analyzed = client.post(f"/v1/documents/{document['id']}/analysis-jobs")
+        assert analyzed.status_code == 202, analyzed.text
+        job_id = analyzed.json()["id"]
+        job = wait_for_job(client, job_id)
+        assert job["status"] == "completed"
+        structure = client.get(f"/v1/documents/{document['id']}/structure")
+        assert structure.status_code == 200
+        assert structure.json()["schema_version"] == "1.0"
 
-    cancelled = client.post(f"/v1/jobs/{job_id}/cancel")
-    assert cancelled.status_code == 202, cancelled.text
-    assert cancelled.json()["status"] == "cancelled"
-    assert client.post(f"/v1/jobs/{job_id}/cancel").status_code == 409
+        # A second job can be cancelled before the worker claims it.
+        job_id = app.state.store.create_job(document["id"])
+        cancelled = client.post(f"/v1/jobs/{job_id}/cancel")
+        assert cancelled.status_code == 202, cancelled.text
+        assert cancelled.json()["status"] == "cancelled"
+        assert client.post(f"/v1/jobs/{job_id}/cancel").status_code == 409
 
 
 def test_delete_document_removes_record_and_stored_file(tmp_path: Path) -> None:
@@ -203,19 +201,21 @@ def test_page_checkpoint_is_persisted_for_completed_job(tmp_path: Path) -> None:
     source = tmp_path / "checkpoint.pdf"
     make_digital_pdf(source, "Checkpoint persistence verification.")
     app = create_app(tmp_path / "server-data")
-    client = TestClient(app)
-    with source.open("rb") as pdf:
-        document = client.post("/v1/documents", files={"file": ("checkpoint.pdf", pdf)}).json()
 
-    job = client.post(f"/v1/documents/{document['id']}/analysis-jobs").json()
-    completed = wait_for_job(client, job["id"])
-    assert completed["status"] == "completed"
-    pages = app.state.store.get_page_results(job["id"])
-    assert pages[0]["status"] == "completed"
-    assert pages[0]["result"]["page_index"] == 0
+    with TestClient(app) as client:
+        with source.open("rb") as pdf:
+            document = client.post(
+                "/v1/documents", files={"file": ("checkpoint.pdf", pdf)}
+            ).json()
+
+        job = client.post(f"/v1/documents/{document['id']}/analysis-jobs").json()
+        completed = wait_for_job(client, job["id"])
+        assert completed["status"] == "completed"
+        pages = app.state.store.get_page_results(job["id"])
+        assert pages[0]["status"] == "completed"
+        assert pages[0]["result"]["page_index"] == 0
 
 
-@pytest.mark.skipif(shutil.which("tesseract") is None, reason="Tesseract executable is not installed")
 def test_tesseract_ocr_returns_text_confidence_and_normalized_coordinates() -> None:
     image = Image.new("RGB", (1600, 300), "white")
     draw = ImageDraw.Draw(image)
