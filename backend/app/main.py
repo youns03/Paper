@@ -16,7 +16,7 @@ import pypdfium2 as pdfium
 import pytesseract
 from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
-from PIL import Image, ImageFile
+from PIL import Image, ImageFile, ImageOps
 
 MAX_UPLOAD_BYTES = int(os.getenv("PAPER_MAX_UPLOAD_BYTES", 50 * 1024 * 1024))
 MAX_PAGES = int(os.getenv("PAPER_MAX_PAGES", "500"))
@@ -547,10 +547,17 @@ def render_pdf_page(
 def ocr_image(image: Image.Image, page_index: int, requested: list[str]) -> list[dict[str, Any]]:
     languages = "+".join(requested) if requested else OCR_LANGUAGES
     try:
+        # OCR is more stable on normalized luminance than on colored scans.
+        # Autocontrast is intentionally mild: it improves faded scans without
+        # applying a destructive hard threshold that can erase Arabic dots/diacritics.
+        normalized_image = ImageOps.autocontrast(
+            ImageOps.grayscale(image.convert("RGB")),
+            cutoff=1,
+        )
         data = pytesseract.image_to_data(
-            image.convert("RGB"),
+            normalized_image,
             lang=languages,
-            config="--psm 3",
+            config="--oem 1 --psm 3",
             output_type=pytesseract.Output.DICT,
         )
     except pytesseract.TesseractNotFoundError as exc:
