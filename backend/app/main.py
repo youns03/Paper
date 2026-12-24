@@ -342,7 +342,7 @@ def table_blocks_from_pdf_page(
     This intentionally targets tables whose grid is available to PyMuPDF's
     table finder. It does not claim OCR table recognition for scanned pages.
     """
-    finder = page.find_tables()
+    finder = page.find_tables(strategy="lines", snap_tolerance=5, join_tolerance=5, intersection_tolerance=5)
     blocks: list[dict[str, Any]] = []
     for table in finder.tables:
         extracted = table.extract()
