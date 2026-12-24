@@ -46,6 +46,10 @@ data class RenderedPageResult(
  * and heuristic page-type classification without mutating original source files.
  */
 object PdfProcessor {
+    const val MAX_SUPPORTED_PAGE_COUNT = 500
+    const val MAX_SOURCE_FILE_BYTES = 250L * 1024L * 1024L
+    const val MAX_ENHANCED_UPLOAD_BYTES = 250L * 1024L * 1024L
+
 
     fun projectDir(context: Context, projectId: String): File {
         val dir = File(context.filesDir, "projects/$projectId")
