@@ -175,7 +175,7 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
         Return only the JSON object matching the response schema.
     """.trimIndent()
 
-    private fun responseFormat(): JSONArray {
+    private fun responseFormat(): JSONObject {
         val block = JSONObject().put("type", "object").put("additionalProperties", false)
             .put("properties", JSONObject()
                 .put("type", JSONObject().put("type", "string").put("enum", JSONArray(listOf(
@@ -202,9 +202,10 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
         val schema = JSONObject().put("type", "object").put("additionalProperties", false)
             .put("properties", JSONObject().put("pages", JSONObject().put("type", "array").put("items", page)))
             .put("required", JSONArray(listOf("pages")))
-        return JSONArray().put(
-            JSONObject().put("type", "text").put("mime_type", "application/json").put("schema", schema)
-        )
+        return JSONObject()
+            .put("type", "text")
+            .put("mime_type", "application/json")
+            .put("schema", schema)
     }
 
     private fun parsePages(raw: String): Map<Int, List<DocumentBlock>> {
@@ -302,7 +303,7 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
     private suspend fun post(
         key: String,
         input: JSONArray,
-        format: JSONArray? = null
+        format: JSONObject? = null
     ): String {
         val body=JSONObject()
             .put("model", DEFAULT_MODEL)
