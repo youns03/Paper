@@ -3,7 +3,14 @@ package com.example.ui.state
 import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.asFlow
 import androidx.lifecycle.viewModelScope
+import androidx.work.BackoffPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.workDataOf
 import com.example.core.prefs.UserPreferencesRepository
 import com.example.core.prefs.UserPrefs
 import com.example.data.ai.GeminiDocumentAiRepository
@@ -12,6 +19,7 @@ import com.example.data.local.AppDatabase
 import com.example.data.pdf.PdfInspectionResult
 import com.example.data.quality.QualityEngine
 import com.example.data.repository.ProjectRepository
+import com.example.data.worker.DocumentProcessingWorker
 import com.example.domain.model.AppLanguage
 import com.example.domain.model.BlockType
 import com.example.domain.model.DocumentBlock
@@ -34,14 +42,17 @@ import com.example.domain.model.TextDirection
 import com.example.domain.model.ThemePreference
 import com.example.domain.model.defaultStages
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 sealed interface AppScreen {
     data object Home : AppScreen
@@ -122,6 +133,10 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isProcessing = MutableStateFlow(false)
     val isProcessing: StateFlow<Boolean> = _isProcessing.asStateFlow()
+
+    private var processingObserverJob: Job? = null
+    private var observedCompletedPages: Int = -1
+    private var observedStage: String? = null
 
     private val _lastIsBuiltInSample = MutableStateFlow(false)
 
@@ -252,6 +267,7 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startPipeline() {
+        if (_isProcessing.value) return
         val pending = _pendingImport.value ?: return
         if (pending.inspection.isCorrupted || pending.inspection.isEncrypted) {
             _bannerMessage.value = pending.inspection.errorMessage ?: "الملف غير صالح للمعالجة"
@@ -291,33 +307,102 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun retryPipelineFrom(stageId: StageId) {
+        if (_isProcessing.value) return
         val doc = _activeDocument.value ?: return
         executePipeline(doc, _lastIsBuiltInSample.value, stageId)
     }
 
     private fun executePipeline(doc: ProjectDocument, isBuiltInSample: Boolean, startFrom: StageId) {
+        processingObserverJob?.cancel()
         viewModelScope.launch {
             _isProcessing.value = true
             try {
-                val result = repo.runPipeline(doc, isBuiltInSample, startFrom) { progressDoc ->
-                    _activeDocument.value = progressDoc
-                }
-                _activeDocument.value = result
-                _qualityIssues.value = QualityEngine.analyzeDocument(result)
-                _selectedBlockId.value = result.pages.firstOrNull()?.blocks?.firstOrNull()?.id
-                undoStack.clear()
-                redoStack.clear()
-                syncUndoFlags()
-                observeProjectVersions(result.id)
+                // The project must exist in Room before WorkManager starts. The worker can then
+                // recover it after process death and continue from its last durable checkpoint.
+                repo.saveDocument(doc, status = "QUEUED")
+                val request = OneTimeWorkRequestBuilder<DocumentProcessingWorker>()
+                    .setInputData(
+                        workDataOf(
+                            DocumentProcessingWorker.KEY_PROJECT_ID to doc.id,
+                            DocumentProcessingWorker.KEY_IS_BUILT_IN_SAMPLE to isBuiltInSample,
+                            DocumentProcessingWorker.KEY_START_STAGE to startFrom.name
+                        )
+                    )
+                    .addTag(DocumentProcessingWorker.TAG)
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+                    .build()
+                WorkManager.getInstance(getApplication()).enqueueUniqueWork(
+                    DocumentProcessingWorker.uniqueWorkName(doc.id),
+                    ExistingWorkPolicy.REPLACE,
+                    request
+                )
+                observeProcessingWork(doc.id)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
+                _isProcessing.value = false
                 _bannerMessage.value = error.localizedMessage
                     ?.takeIf { it.isNotBlank() }
-                    ?: "تعذّرت معالجة المستند. يمكنك إعادة المحاولة من المرحلة المتوقفة."
-            } finally {
-                _isProcessing.value = false
+                    ?: "تعذّر جدولة معالجة المستند."
             }
+        }
+    }
+
+    private fun observeProcessingWork(projectId: String) {
+        processingObserverJob?.cancel()
+        processingObserverJob = viewModelScope.launch {
+            val uniqueName = DocumentProcessingWorker.uniqueWorkName(projectId)
+            WorkManager.getInstance(getApplication())
+                .getWorkInfosForUniqueWorkLiveData(uniqueName)
+                .asFlow()
+                .takeWhile { workInfos ->
+                    val work = workInfos.firstOrNull() ?: return@takeWhile true
+                    val active = work.state == WorkInfo.State.ENQUEUED ||
+                        work.state == WorkInfo.State.RUNNING ||
+                        work.state == WorkInfo.State.BLOCKED
+                    _isProcessing.value = active
+
+                    val completedPages = work.progress.getInt(
+                        DocumentProcessingWorker.KEY_PROGRESS_COMPLETED_PAGES, -1
+                    )
+                    val stage = work.progress.getString(DocumentProcessingWorker.KEY_PROGRESS_STAGE)
+                    if (completedPages != observedCompletedPages || stage != observedStage ||
+                        work.state.isFinished
+                    ) {
+                        observedCompletedPages = completedPages
+                        observedStage = stage
+                        runCatching { repo.loadDocument(projectId) }.getOrNull()?.let { latest ->
+                            if (_activeDocument.value?.id == projectId) {
+                                _activeDocument.value = latest
+                            }
+                            if (work.state.isFinished) {
+                                _qualityIssues.value = QualityEngine.analyzeDocument(latest)
+                                _selectedBlockId.value = latest.pages.firstOrNull()?.blocks?.firstOrNull()?.id
+                                observeProjectVersions(latest.id)
+                            }
+                        }
+                    }
+
+                    when (work.state) {
+                        WorkInfo.State.SUCCEEDED -> {
+                            _isProcessing.value = false
+                            _bannerMessage.value = "اكتملت معالجة المستند بنجاح."
+                        }
+                        WorkInfo.State.FAILED -> {
+                            _isProcessing.value = false
+                            _bannerMessage.value = work.outputData.getString(
+                                DocumentProcessingWorker.KEY_ERROR
+                            ) ?: "توقفت المعالجة. يمكنك استئنافها من المرحلة غير المكتملة."
+                        }
+                        WorkInfo.State.CANCELLED -> {
+                            _isProcessing.value = false
+                            _bannerMessage.value = "تم إيقاف معالجة المستند."
+                        }
+                        else -> Unit
+                    }
+                    !work.state.isFinished
+                }
+                .collect()
         }
     }
 
@@ -332,7 +417,11 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
             redoStack.clear()
             syncUndoFlags()
             observeProjectVersions(doc.id)
+            _isProcessing.value = false
+            observedCompletedPages = -1
+            observedStage = null
             navigateTo(target)
+            observeProcessingWork(projectId)
         }
     }
 

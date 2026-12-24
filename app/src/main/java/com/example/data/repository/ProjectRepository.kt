@@ -231,6 +231,7 @@ class ProjectRepository(
             )
             delay(180)
             updateStage(StageId.INGEST, StageStatus.COMPLETED, 1f, "تم فحص ${check.pageCount} صفحات بأمان", System.currentTimeMillis() - t0)
+            saveDocument(doc, status = "PROCESSING")
         }
 
         // Stage 2: Render & Classify Pages
@@ -265,6 +266,7 @@ class ProjectRepository(
             }
             doc = doc.copy(pages = pages)
             updateStage(StageId.ANALYZE_PAGES, StageStatus.COMPLETED, 1f, "اكتمل تصنيف ${pages.size} صفحات", System.currentTimeMillis() - t0)
+            saveDocument(doc, status = "PROCESSING")
         }
 
         // Stage 3: Real Pixel-Level Image Enhancement
@@ -304,6 +306,7 @@ class ProjectRepository(
             }
             doc = doc.copy(pages = enhancedPages)
             updateStage(StageId.ENHANCE_IMAGES, StageStatus.COMPLETED, 1f, "تم حفظ النسخ المحسّنة مع الإبقاء على الأصل", System.currentTimeMillis() - t0)
+            saveDocument(doc, status = "PROCESSING")
         }
 
         // Stage 4: OCR & layout extraction through the user's Gemini API key.
