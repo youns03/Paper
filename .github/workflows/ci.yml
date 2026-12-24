@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feature/**"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend-tests:
+    name: Backend tests (Python)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install Tesseract OCR (ara/fra/eng)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr tesseract-ocr-ara tesseract-ocr-fra tesseract-ocr-eng
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+      - name: Run backend tests
+        run: python -m pytest tests/ -q
+
+  android-build:
+    name: Android build & unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      # The action's default packages include the removed legacy 'tools'
+      # package, which makes sdkmanager fail; pass explicit packages instead.
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-37.0 build-tools;37.0.0"
+      - name: Run Android unit tests
+        run: |
+          # Maven Central intermittently returns HTTP 429 for this large
+          # Robolectric artifact; retry a few times before failing the job.
+          for attempt in 1 2 3; do
+            ./gradlew :app:testDebugUnitTest --stacktrace && break
+            if [ "$attempt" = "3" ]; then exit 1; fi
+            echo "Gradle attempt $attempt failed; retrying in 20s..."
+            sleep 20
+          done
+      # The debug build type references ${rootDir}/debug.keystore, which is
+      # gitignored and absent on CI runners; generate a throwaway one.
+      - name: Generate debug keystore
+        run: |
+          keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android \
+            -dname "CN=Android Debug,O=Android,C=US"
+      - name: Assemble debug APK
+        run: |
+          for attempt in 1 2 3; do
+            ./gradlew :app:assembleDebug --stacktrace && break
+            if [ "$attempt" = "3" ]; then exit 1; fi
+            echo "Gradle attempt $attempt failed; retrying in 20s..."
+            sleep 20
+          done

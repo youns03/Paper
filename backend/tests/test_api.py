@@ -74,6 +74,86 @@ def test_structure_requires_completed_analysis(tmp_path: Path) -> None:
     assert response.status_code == 409
 
 
+def test_versioned_contract_and_cancelled_job(tmp_path: Path) -> None:
+    source = tmp_path / "versioned.pdf"
+    make_digital_pdf(source, "Versioned API contract verification.")
+    app = create_app(tmp_path / "server-data")
+    client = TestClient(app)
+    assert client.get("/ready").json() == {"status": "ready", "database": "ok"}
+
+    with source.open("rb") as pdf:
+        response = client.post(
+            "/v1/documents", files={"file": ("versioned.pdf", pdf, "application/pdf")}
+        )
+    assert response.status_code == 201, response.text
+    document = response.json()
+    analyzed = client.post(f"/v1/documents/{document['id']}/analysis-jobs")
+    assert analyzed.status_code == 202, analyzed.text
+    job_id = analyzed.json()["id"]
+    job = client.get(f"/v1/jobs/{job_id}")
+    assert job.status_code == 200
+    assert job.json()["status"] == "completed"
+    structure = client.get(f"/v1/documents/{document['id']}/structure")
+    assert structure.status_code == 200
+    assert structure.json()["schema_version"] == "1.0"
+
+    # A second job can be cancelled before a worker starts it.
+    store = app.state.store
+    job_id = store.create_job(document["id"])
+
+    cancelled = client.post(f"/v1/jobs/{job_id}/cancel")
+    assert cancelled.status_code == 202, cancelled.text
+    assert cancelled.json()["status"] == "cancelled"
+    assert client.post(f"/v1/jobs/{job_id}/cancel").status_code == 409
+
+
+def test_delete_document_removes_record_and_stored_file(tmp_path: Path) -> None:
+    source = tmp_path / "sample.pdf"
+    make_digital_pdf(source, "A short but real test paragraph.")
+    client = TestClient(create_app(tmp_path / "server-data"))
+    with source.open("rb") as pdf:
+        document = client.post("/documents", files={"file": ("sample.pdf", pdf)}).json()
+    document_id = document["id"]
+
+    stored_files = list((tmp_path / "server-data" / "documents").glob(f"{document_id}.*"))
+    assert len(stored_files) == 1
+
+    deleted = client.delete(f"/documents/{document_id}")
+    assert deleted.status_code == 204
+    assert not stored_files[0].exists()
+
+    missing = client.get(f"/documents/{document_id}")
+    assert missing.status_code == 404
+
+    deleted_again = client.delete(f"/documents/{document_id}")
+    assert deleted_again.status_code == 404
+
+
+def test_api_token_protects_document_routes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("PAPER_API_TOKEN", "test-secret")
+    client = TestClient(create_app(tmp_path / "server-data"))
+
+    assert client.get("/health").status_code == 200
+    assert client.get("/documents/missing").status_code == 401
+    assert client.get(
+        "/documents/missing", headers={"Authorization": "Bearer test-secret"}
+    ).status_code == 404
+
+
+def test_page_checkpoint_is_persisted_for_completed_job(tmp_path: Path) -> None:
+    source = tmp_path / "checkpoint.pdf"
+    make_digital_pdf(source, "Checkpoint persistence verification.")
+    app = create_app(tmp_path / "server-data")
+    client = TestClient(app)
+    with source.open("rb") as pdf:
+        document = client.post("/v1/documents", files={"file": ("checkpoint.pdf", pdf)}).json()
+
+    job = client.post(f"/v1/documents/{document['id']}/analysis-jobs").json()
+    pages = app.state.store.get_page_results(job["id"])
+    assert pages[0]["status"] == "completed"
+    assert pages[0]["result"]["page_index"] == 0
+
+
 @pytest.mark.skipif(shutil.which("tesseract") is None, reason="Tesseract executable is not installed")
 def test_tesseract_ocr_returns_text_confidence_and_normalized_coordinates() -> None:
     image = Image.new("RGB", (1600, 300), "white")
