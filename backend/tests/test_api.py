@@ -150,6 +150,10 @@ def test_api_token_protects_document_routes(monkeypatch: pytest.MonkeyPatch, tmp
     assert client.get(
         "/documents/missing", headers={"Authorization": "Bearer test-secret"}
     ).status_code == 404
+    assert client.get(
+        "/v1/session", headers={"Authorization": "Bearer test-secret"}
+    ).json() == {"authenticated": True}
+    assert client.get("/v1/session").status_code == 401
 
 
 def test_page_checkpoint_is_persisted_for_completed_job(tmp_path: Path) -> None:
