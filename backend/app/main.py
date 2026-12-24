@@ -11,7 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-import fitz
+import pdfplumber
+import pypdfium2 as pdfium
 import pytesseract
 from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
@@ -352,34 +353,36 @@ def _bbox_intersection_ratio(
 
 
 def table_blocks_from_pdf_page(
-    page: fitz.Page,
+    page: pdfplumber.page.Page,
     page_index: int,
     width: float,
     height: float,
     requested: list[str],
 ) -> list[dict[str, Any]]:
-    """Extract bordered/native PDF tables into editable row/cell data.
+    """Extract digital PDF tables using pdfplumber's line/text strategies.
 
-    This intentionally targets tables whose grid is available to PyMuPDF's
-    table finder. It does not claim OCR table recognition for scanned pages.
+    This targets machine-generated PDFs. It is not scanned-image table OCR.
     """
-    finder = page.find_tables(
-        strategy="lines",
-        snap_tolerance=5,
-        join_tolerance=5,
-        intersection_tolerance=5,
-    )
-    # Some PDFs encode table boundaries as aligned text rather than vector
-    # lines. Use PyMuPDF's text strategy as a conservative second pass.
-    if not finder.tables:
-        finder = page.find_tables(
-            strategy="text",
-            min_words_vertical=3,
-            min_words_horizontal=1,
-            intersection_tolerance=5,
-        )
+    line_settings = {
+        "vertical_strategy": "lines",
+        "horizontal_strategy": "lines",
+        "snap_tolerance": 5,
+        "join_tolerance": 5,
+        "intersection_tolerance": 5,
+    }
+    tables = page.find_tables(table_settings=line_settings)
+    if not tables:
+        text_settings = {
+            "vertical_strategy": "text",
+            "horizontal_strategy": "text",
+            "min_words_vertical": 3,
+            "min_words_horizontal": 1,
+            "intersection_tolerance": 5,
+        }
+        tables = page.find_tables(table_settings=text_settings)
+
     blocks: list[dict[str, Any]] = []
-    for table in finder.tables:
+    for table in tables:
         extracted = table.extract()
         rows = [
             [str(cell or "").strip() for cell in row]
@@ -390,9 +393,9 @@ def table_blocks_from_pdf_page(
         if not rows or not any(cell for row in rows for cell in row):
             continue
 
-        x0, y0, x1, y1 = (float(value) for value in table.bbox)
+        x0, top, x1, bottom = (float(value) for value in table.bbox)
         all_text = " ".join(cell for row in rows for cell in row if cell)
-        is_rtl = any("\u0600" <= char <= "\u06ff" for char in all_text)
+        is_rtl = any("\\u0600" <= char <= "\\u06ff" for char in all_text)
         blocks.append(
             {
                 "id": str(uuid.uuid4()),
@@ -404,7 +407,7 @@ def table_blocks_from_pdf_page(
                 "direction": "rtl" if is_rtl else "ltr",
                 "confidence": 1.0,
                 "reading_order": 0,
-                "bbox": [x0 / width, y0 / height, x1 / width, y1 / height],
+                "bbox": [x0 / width, top / height, x1 / width, bottom / height],
                 "source": "digital_pdf_table",
                 "table_data": {
                     "rows": rows,
@@ -417,7 +420,7 @@ def table_blocks_from_pdf_page(
 
 
 def text_blocks_from_pdf_page(
-    page: fitz.Page,
+    page: pdfplumber.page.Page,
     page_index: int,
     width: float,
     height: float,
@@ -426,42 +429,43 @@ def text_blocks_from_pdf_page(
 ) -> list[dict[str, Any]]:
     blocks: list[dict[str, Any]] = []
     excluded_regions = excluded_regions or []
-    raw_blocks = page.get_text("dict").get("blocks", [])
-    for raw in raw_blocks:
-        if raw.get("type") != 0:
+    for line in page.extract_text_lines(strip=True, return_chars=True):
+        text = str(line.get("text") or "").strip()
+        if not text:
             continue
-        lines = raw.get("lines", [])
-        for line in lines:
-            spans = line.get("spans", [])
-            text = "".join(span.get("text", "") for span in spans).strip()
-            if not text:
-                continue
-            x0, y0, x1, y1 = (float(value) for value in line.get("bbox", raw.get("bbox", (0, 0, width, height))))
-            line_bbox = (x0, y0, x1, y1)
-            if any(_bbox_intersection_ratio(line_bbox, region) >= 0.5 for region in excluded_regions):
-                continue
-            font_size = max((float(span.get("size", 12)) for span in spans), default=12.0)
-            language = detect_language(text, requested)
-            blocks.append(
-                {
-                    "id": str(uuid.uuid4()),
-                    "page_index": page_index,
-                    "type": "heading" if font_size >= 18 else "paragraph",
-                    "text": text,
-                    "original_text": text,
-                    "language": language,
-                    "direction": "rtl" if language == "ar" else "ltr",
-                    "confidence": 1.0,
-                    "reading_order": len(blocks),
-                    "bbox": [x0 / width, y0 / height, x1 / width, y1 / height],
-                    "source": "digital_pdf_text",
-                }
-            )
+        x0 = float(line.get("x0", 0))
+        top = float(line.get("top", 0))
+        x1 = float(line.get("x1", width))
+        bottom = float(line.get("bottom", height))
+        line_bbox = (x0, top, x1, bottom)
+        if any(_bbox_intersection_ratio(line_bbox, region) >= 0.5 for region in excluded_regions):
+            continue
+        chars = line.get("chars") or []
+        font_size = max(
+            (float(char.get("size", 12)) for char in chars),
+            default=12.0,
+        )
+        language = detect_language(text, requested)
+        blocks.append(
+            {
+                "id": str(uuid.uuid4()),
+                "page_index": page_index,
+                "type": "heading" if font_size >= 18 else "paragraph",
+                "text": text,
+                "original_text": text,
+                "language": language,
+                "direction": "rtl" if language == "ar" else "ltr",
+                "confidence": 1.0,
+                "reading_order": len(blocks),
+                "bbox": [x0 / width, top / height, x1 / width, bottom / height],
+                "source": "digital_pdf_text",
+            }
+        )
     return blocks
 
 
 def extract_digital_pdf_page_blocks(
-    page: fitz.Page,
+    page: pdfplumber.page.Page,
     page_index: int,
     width: float,
     height: float,
@@ -489,6 +493,23 @@ def extract_digital_pdf_page_blocks(
     for order, block in enumerate(blocks):
         block["reading_order"] = order
     return blocks
+
+
+def render_pdf_page(
+    pdf: pdfium.PdfDocument,
+    page_index: int,
+    scale: float = 2.0,
+) -> Image.Image:
+    """Render one PDF page into an RGB Pillow image with explicit native cleanup."""
+    page = pdf[page_index]
+    try:
+        bitmap = page.render(scale=scale)
+        try:
+            return bitmap.to_pil().convert("RGB")
+        finally:
+            bitmap.close()
+    finally:
+        page.close()
 
 
 def ocr_image(image: Image.Image, page_index: int, requested: list[str]) -> list[dict[str, Any]]:
@@ -569,75 +590,92 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
         path = Path(document["path"])
         pages: list[dict[str, Any]] = []
         if document["media_type"] == "application/pdf":
-            pdf = fitz.open(path)
-            if pdf.is_encrypted:
-                raise ValueError("Password-protected PDFs are not supported in this milestone.")
-            for index, page in enumerate(pdf):
-                if store.is_job_cancelled(job_id):
-                    pdf.close()
-                    return
-                checkpoint = checkpoints.get(index)
-                if checkpoint and checkpoint["status"] == "completed" and checkpoint.get("result"):
-                    pages.append(checkpoint["result"])
-                    store.update_job(
-                        job_id,
-                        status="running",
-                        progress=0.05 + 0.9 * (index + 1) / max(len(pdf), 1),
-                        stage=f"page:{index + 1}/{len(pdf)} (restored)",
-                    )
-                    continue
+            with pdfplumber.open(path) as pdf:
+                if not pdf.is_extractable:
+                    raise ValueError("Password-protected or non-extractable PDFs are not supported.")
+                render_pdf = pdfium.PdfDocument(str(path))
                 try:
-                    width, height = float(page.rect.width), float(page.rect.height)
-                    text_blocks = extract_digital_pdf_page_blocks(
-                        page, index, width, height, requested_languages
-                    )
-                    extracted_characters = sum(len(block.get("text", "")) for block in text_blocks)
-                    extracted_characters += sum(
-                        len(cell)
-                        for block in text_blocks
-                        for row in (block.get("table_data") or {}).get("rows", [])
-                        for cell in row
-                    )
-                    has_native_table = any(block["type"] == "table" for block in text_blocks)
-                    if extracted_characters < 12 and not has_native_table:
-                        pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
-                        image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
-                        text_blocks = ocr_image(image, index, requested_languages)
-                        page_source = "tesseract_ocr"
-                    else:
-                        page_source = "digital_pdf_text"
-                    page_result = {
-                        "id": str(uuid.uuid4()),
-                        "page_index": index,
-                        "width": width,
-                        "height": height,
-                        "source": page_source,
-                        "blocks": text_blocks,
-                        "error": None,
-                    }
-                    pages.append(page_result)
-                    store.save_page_result(job_id, index, status="completed", result=page_result)
-                except Exception as page_error:
-                    page_result = {
-                        "id": str(uuid.uuid4()),
-                        "page_index": index,
-                        "width": float(page.rect.width),
-                        "height": float(page.rect.height),
-                        "source": "unprocessed",
-                        "blocks": [],
-                        "error": str(page_error),
-                    }
-                    pages.append(page_result)
-                    store.save_page_result(
-                        job_id, index, status="failed", result=page_result, error=str(page_error)
-                    )
-                store.update_job(
-                    job_id,
-                    status="running",
-                    progress=0.05 + 0.9 * (index + 1) / max(len(pdf), 1),
-                    stage=f"page:{index + 1}/{len(pdf)}",
-                )
-            pdf.close()
+                    total_pages = len(pdf.pages)
+                    for index, page in enumerate(pdf.pages):
+                        if store.is_job_cancelled(job_id):
+                            return
+                        checkpoint = checkpoints.get(index)
+                        if checkpoint and checkpoint["status"] == "completed" and checkpoint.get("result"):
+                            pages.append(checkpoint["result"])
+                            store.update_job(
+                                job_id,
+                                status="running",
+                                progress=0.05 + 0.9 * (index + 1) / max(total_pages, 1),
+                                stage=f"page:{index + 1}/{total_pages} (restored)",
+                            )
+                            continue
+                        try:
+                            width, height = float(page.width), float(page.height)
+                            text_blocks = extract_digital_pdf_page_blocks(
+                                page, index, width, height, requested_languages
+                            )
+                            extracted_characters = sum(
+                                len(block.get("text", "")) for block in text_blocks
+                            )
+                            extracted_characters += sum(
+                                len(cell)
+                                for block in text_blocks
+                                for row in (block.get("table_data") or {}).get("rows", [])
+                                for cell in row
+                            )
+                            has_native_table = any(
+                                block["type"] == "table" for block in text_blocks
+                            )
+                            if extracted_characters < 12 and not has_native_table:
+                                image = render_pdf_page(render_pdf, index, scale=2.0)
+                                text_blocks = ocr_image(image, index, requested_languages)
+                                image.close()
+                                page_source = "tesseract_ocr"
+                            else:
+                                page_source = (
+                                    "digital_pdf_table"
+                                    if has_native_table and extracted_characters == 0
+                                    else "digital_pdf_text"
+                                )
+                            page_result = {
+                                "id": str(uuid.uuid4()),
+                                "page_index": index,
+                                "width": width,
+                                "height": height,
+                                "source": page_source,
+                                "blocks": text_blocks,
+                                "error": None,
+                            }
+                            pages.append(page_result)
+                            store.save_page_result(
+                                job_id, index, status="completed", result=page_result
+                            )
+                        except Exception as page_error:
+                            page_result = {
+                                "id": str(uuid.uuid4()),
+                                "page_index": index,
+                                "width": float(page.width),
+                                "height": float(page.height),
+                                "source": "unprocessed",
+                                "blocks": [],
+                                "error": str(page_error),
+                            }
+                            pages.append(page_result)
+                            store.save_page_result(
+                                job_id,
+                                index,
+                                status="failed",
+                                result=page_result,
+                                error=str(page_error),
+                            )
+                        store.update_job(
+                            job_id,
+                            status="running",
+                            progress=0.05 + 0.9 * (index + 1) / max(total_pages, 1),
+                            stage=f"page:{index + 1}/{total_pages}",
+                        )
+                finally:
+                    render_pdf.close()
         else:
             if store.is_job_cancelled(job_id):
                 return
@@ -805,11 +843,13 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             if header.startswith(b"%PDF-"):
                 media_type, suffix = "application/pdf", ".pdf"
                 try:
-                    pdf = fitz.open(temp_path)
-                    if pdf.is_encrypted:
-                        raise HTTPException(status_code=422, detail="Password-protected PDFs are not supported.")
-                    page_count = len(pdf)
-                    pdf.close()
+                    with pdfplumber.open(temp_path) as pdf:
+                        if not pdf.is_extractable:
+                            raise HTTPException(
+                                status_code=422,
+                                detail="Password-protected or non-extractable PDFs are not supported.",
+                            )
+                        page_count = len(pdf.pages)
                 except HTTPException:
                     raise
                 except Exception as exc:
