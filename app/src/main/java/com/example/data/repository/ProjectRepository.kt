@@ -275,7 +275,12 @@ class ProjectRepository(
             updateStage(StageId.ENHANCE_IMAGES, StageStatus.RUNNING, 0.1f, "تحسين التباين وإزالة الظلال وتوضيح الحروف...")
             val enhancedPages = doc.pages.mapIndexed { idx, page ->
                 val srcPath = page.originalImagePath
-                if (!srcPath.isNullOrBlank() && File(srcPath).exists()) {
+                // Digital-text pages already have searchable PDF text. Avoid
+                // decoding/enhancing 200 unnecessary page bitmaps on long PDFs.
+                if (page.pageType != PageType.DIGITAL_TEXT &&
+                    !srcPath.isNullOrBlank() &&
+                    File(srcPath).exists()
+                ) {
                     val bmp = BitmapFactory.decodeFile(srcPath)
                     if (bmp != null) {
                         val enhanced = ImageEnhancer.enhance(bmp, doc.enhancementOptions)
