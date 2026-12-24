@@ -788,7 +788,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.middleware("http")
     async def require_api_token(request: Request, call_next):
         configured_token = os.getenv("PAPER_API_TOKEN", "").strip()
-        auth_required = os.getenv("PAPER_REQUIRE_AUTH", "0").lower() in {"1", "true", "yes"}
+        auth_required = os.getenv("PAPER_REQUIRE_AUTH", "1").lower() in {"1", "true", "yes"}
         public_paths = {"/health", "/ready", "/docs", "/openapi.json", "/redoc"}
         if request.url.path not in public_paths and (configured_token or auth_required):
             if not configured_token:
