@@ -55,7 +55,9 @@ fun normalizeBackendBaseUrl(raw: String): String? {
     val host = uri.host?.lowercase() ?: return null
     if (uri.userInfo != null) return null
     val isLocal = host in LOCAL_DEV_HOSTS || isPrivateLanHost(host)
-    if (scheme == "http" && !isLocal) return null
+    // Cleartext is a debug-only convenience for the emulator/private LAN.
+    // Release builds must use HTTPS even for private IP addresses.
+    if (scheme == "http" && !(com.example.BuildConfig.DEBUG && isLocal)) return null
     val base = trimmed.trimEnd('/')
     return "$base/"
 }
