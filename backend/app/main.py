@@ -628,6 +628,12 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=503, detail="Database is not ready.") from exc
         return {"status": "ready", "database": "ok"}
 
+    @app.get("/session")
+    def session() -> dict[str, bool]:
+        # This route is intentionally protected by the Bearer middleware.
+        # Clients use it to verify configured credentials, not just liveness.
+        return {"authenticated": True}
+
     @app.post("/documents", status_code=201)
     async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
         document_id = str(uuid.uuid4())
@@ -771,6 +777,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     # Versioned aliases are the supported contract for new clients. Legacy routes
     # remain available so existing builds do not break during migration.
     versioned_routes = [
+        ("/v1/session", session, ["GET"], 200),
         ("/v1/documents", upload_document, ["POST"], 201),
         ("/v1/documents/{document_id}", get_document, ["GET"], 200),
         ("/v1/documents/{document_id}/analysis-jobs", analyze, ["POST"], 202),
