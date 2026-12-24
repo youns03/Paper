@@ -40,7 +40,8 @@ interface PaperApiService {
     @Multipart
     @POST("v1/documents")
     suspend fun uploadDocument(
-        @Part file: MultipartBody.Part
+        @Part file: MultipartBody.Part,
+        @Part enhancedPages: List<MultipartBody.Part> = emptyList()
     ): BackendDocument
 
     @POST("v1/documents/{documentId}/analysis-jobs")
