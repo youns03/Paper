@@ -362,7 +362,11 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
             WorkManager.getInstance(getApplication())
                 .getWorkInfosForUniqueWorkFlow(uniqueName)
                 .takeWhile { workInfos ->
-                    val work = workInfos.firstOrNull() ?: return@takeWhile true
+                    val work = workInfos.firstOrNull {
+                        it.state == WorkInfo.State.ENQUEUED ||
+                            it.state == WorkInfo.State.RUNNING ||
+                            it.state == WorkInfo.State.BLOCKED
+                    } ?: workInfos.lastOrNull() ?: return@takeWhile true
                     val active = work.state == WorkInfo.State.ENQUEUED ||
                         work.state == WorkInfo.State.RUNNING ||
                         work.state == WorkInfo.State.BLOCKED
@@ -372,6 +376,27 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
                         DocumentProcessingWorker.KEY_PROGRESS_COMPLETED_PAGES, -1
                     )
                     val stage = work.progress.getString(DocumentProcessingWorker.KEY_PROGRESS_STAGE)
+                    val fraction = work.progress.getFloat(
+                        DocumentProcessingWorker.KEY_PROGRESS_FRACTION, -1f
+                    )
+                    val progressMessage = work.progress.getString(
+                        DocumentProcessingWorker.KEY_PROGRESS_MESSAGE
+                    )
+                    val activeStageId = stage?.let { name ->
+                        runCatching { StageId.valueOf(name) }.getOrNull()
+                    }
+                    val currentDocument = _activeDocument.value
+                    if (currentDocument?.id == projectId && activeStageId != null && fraction >= 0f) {
+                        _activeDocument.value = currentDocument.copy(
+                            stages = currentDocument.stages.map { state ->
+                                if (state.id == activeStageId) state.copy(
+                                    status = com.example.domain.model.StageStatus.RUNNING,
+                                    progress = fraction.coerceIn(0f, 1f),
+                                    message = progressMessage?.takeIf { it.isNotBlank() } ?: state.message
+                                ) else state
+                            }
+                        )
+                    }
                     if (completedPages != observedCompletedPages || stage != observedStage ||
                         work.state.isFinished
                     ) {

@@ -38,6 +38,7 @@ class DocumentProcessingWorker(
         const val KEY_FORCE_START_STAGE = "force_start_stage"
         const val KEY_ERROR = "processing_error"
         const val KEY_PROGRESS_STAGE = "progress_stage"
+        const val KEY_PROGRESS_MESSAGE = "progress_message"
         const val KEY_PROGRESS_COMPLETED_PAGES = "progress_completed_pages"
         const val KEY_PROGRESS_TOTAL_PAGES = "progress_total_pages"
         const val KEY_PROGRESS_FRACTION = "progress_fraction"
@@ -97,7 +98,8 @@ class DocumentProcessingWorker(
                         KEY_PROGRESS_STAGE to (activeStage?.id?.name ?: ""),
                         KEY_PROGRESS_COMPLETED_PAGES to progressDocument.pages.count { it.ocrCompleted },
                         KEY_PROGRESS_TOTAL_PAGES to progressDocument.pages.size,
-                        KEY_PROGRESS_FRACTION to (activeStage?.progress ?: 0f)
+                        KEY_PROGRESS_FRACTION to (activeStage?.progress ?: 0f),
+                        KEY_PROGRESS_MESSAGE to (activeStage?.message ?: "")
                     )
                 )
             }
