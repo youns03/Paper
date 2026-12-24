@@ -191,6 +191,38 @@ class Store:
             results[item["page_index"]] = item
         return results
 
+    def get_page_result(self, job_id: str, page_index: int) -> dict[str, Any] | None:
+        """Load one checkpoint only; large documents must not hydrate every page in RAM."""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM job_pages WHERE job_id = ? AND page_index = ?",
+                (job_id, page_index),
+            ).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        if item["result_json"]:
+            item["result"] = json.loads(item.pop("result_json"))
+        else:
+            item.pop("result_json", None)
+        return item
+
+    def page_error_summary(self, job_id: str) -> tuple[int, list[str]]:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT COUNT(*) AS total, "
+                "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed "
+                "FROM job_pages WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            errors = db.execute(
+                "SELECT error FROM job_pages WHERE job_id = ? AND status = 'failed' "
+                "AND error IS NOT NULL ORDER BY page_index LIMIT 20",
+                (job_id,),
+            ).fetchall()
+        return int(row["failed"] or 0), [str(item["error"]) for item in errors]
+
+
     def ensure_job_pages(self, job_id: str, document_id: str) -> None:
         with self.connect() as db:
             page_count = db.execute(
@@ -578,6 +610,7 @@ def ocr_image(image: Image.Image, page_index: int, requested: list[str]) -> list
 
 
 def analyze_document(store: Store, document_id: str, job_id: str, requested_languages: list[str]) -> None:
+    """Analyze one page at a time and persist checkpoints without retaining a long PDF in RAM."""
     document = store.get_document(document_id)
     if document is None:
         store.update_job(job_id, status="failed", progress=0, stage="ingest", error="Document not found.")
@@ -585,23 +618,25 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
     try:
         store.update_job(job_id, status="running", progress=0.02, stage="inspect")
         store.ensure_job_pages(job_id, document_id)
-        store.mark_job_pages_running(job_id)
-        checkpoints = store.get_page_results(job_id)
         path = Path(document["path"])
-        pages: list[dict[str, Any]] = []
+        total_pages = int(document["page_count"])
+        # Keep inline results only for small documents to preserve the legacy API contract.
+        # Long documents keep page payloads solely in SQLite checkpoints and expose page APIs.
+        inline_pages: list[dict[str, Any]] | None = [] if total_pages <= 20 else None
+
         if document["media_type"] == "application/pdf":
             with pdfplumber.open(path) as pdf:
                 if not pdf.doc.is_extractable:
                     raise ValueError("Password-protected or non-extractable PDFs are not supported.")
                 render_pdf = pdfium.PdfDocument(str(path))
                 try:
-                    total_pages = len(pdf.pages)
                     for index, page in enumerate(pdf.pages):
                         if store.is_job_cancelled(job_id):
                             return
-                        checkpoint = checkpoints.get(index)
+                        checkpoint = store.get_page_result(job_id, index)
                         if checkpoint and checkpoint["status"] == "completed" and checkpoint.get("result"):
-                            pages.append(checkpoint["result"])
+                            if inline_pages is not None:
+                                inline_pages.append(checkpoint["result"])
                             store.update_job(
                                 job_id,
                                 status="running",
@@ -623,13 +658,13 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                                 for row in (block.get("table_data") or {}).get("rows", [])
                                 for cell in row
                             )
-                            has_native_table = any(
-                                block["type"] == "table" for block in text_blocks
-                            )
+                            has_native_table = any(block["type"] == "table" for block in text_blocks)
                             if extracted_characters < 12 and not has_native_table:
                                 image = render_pdf_page(render_pdf, index, scale=2.0)
-                                text_blocks = ocr_image(image, index, requested_languages)
-                                image.close()
+                                try:
+                                    text_blocks = ocr_image(image, index, requested_languages)
+                                finally:
+                                    image.close()
                                 page_source = "tesseract_ocr"
                             else:
                                 page_source = (
@@ -646,10 +681,7 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                                 "blocks": text_blocks,
                                 "error": None,
                             }
-                            pages.append(page_result)
-                            store.save_page_result(
-                                job_id, index, status="completed", result=page_result
-                            )
+                            store.save_page_result(job_id, index, status="completed", result=page_result)
                         except Exception as page_error:
                             page_result = {
                                 "id": str(uuid.uuid4()),
@@ -660,14 +692,11 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                                 "blocks": [],
                                 "error": str(page_error),
                             }
-                            pages.append(page_result)
                             store.save_page_result(
-                                job_id,
-                                index,
-                                status="failed",
-                                result=page_result,
-                                error=str(page_error),
+                                job_id, index, status="failed", result=page_result, error=str(page_error)
                             )
+                        if inline_pages is not None:
+                            inline_pages.append(page_result)
                         store.update_job(
                             job_id,
                             status="running",
@@ -679,9 +708,9 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
         else:
             if store.is_job_cancelled(job_id):
                 return
-            checkpoint = checkpoints.get(0)
+            checkpoint = store.get_page_result(job_id, 0)
             if checkpoint and checkpoint["status"] == "completed" and checkpoint.get("result"):
-                pages.append(checkpoint["result"])
+                page_result = checkpoint["result"]
             else:
                 with Image.open(path) as image:
                     image.load()
@@ -696,27 +725,33 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                     "blocks": blocks,
                     "error": None,
                 }
-                pages.append(page_result)
                 store.save_page_result(job_id, 0, status="completed", result=page_result)
+            if inline_pages is not None:
+                inline_pages.append(page_result)
             store.update_job(job_id, status="running", progress=0.95, stage="page:1/1")
 
+        if store.is_job_cancelled(job_id):
+            return
+        failed_count, page_errors = store.page_error_summary(job_id)
         structure = {
             "schema_version": "1.0",
             "document_id": document_id,
             "source_filename": document["filename"],
-            "page_count": len(pages),
-            "pages": pages,
+            "page_count": total_pages,
+            "job_id": job_id,
+            "pages": inline_pages if inline_pages is not None else [],
+            "pages_paged": inline_pages is None,
         }
-        if store.is_job_cancelled(job_id):
-            return
         store.save_structure(document_id, structure)
-        page_errors = [page["error"] for page in pages if page["error"]]
-        if len(page_errors) == len(pages):
-            store.update_job(job_id, status="failed", progress=1.0, stage="failed", error="; ".join(page_errors), result=structure)
+        if failed_count == total_pages:
+            store.update_job(
+                job_id, status="failed", progress=1.0, stage="failed",
+                error="; ".join(page_errors), result=structure,
+            )
         else:
             store.update_job(
                 job_id,
-                status="completed" if not page_errors else "completed_with_errors",
+                status="completed" if failed_count == 0 else "completed_with_errors",
                 progress=1.0,
                 stage="complete",
                 error="; ".join(page_errors) if page_errors else None,
@@ -724,7 +759,6 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
             )
     except Exception as error:
         store.update_job(job_id, status="failed", progress=1.0, stage="failed", error=str(error))
-
 
 def public_document(document: dict[str, Any]) -> dict[str, Any]:
     return {
@@ -946,6 +980,39 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         app.state.store.cancel_job(job_id)
         return app.state.store.get_job(job_id) or job
 
+    @app.get("/documents/{document_id}/structure/manifest")
+    def get_structure_manifest(document_id: str) -> dict[str, Any]:
+        document = app.state.store.get_document(document_id)
+        if document is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        if not document["structure_json"]:
+            raise HTTPException(status_code=409, detail="Document has not been analyzed yet.")
+        structure = json.loads(document["structure_json"])
+        structure["pages"] = []
+        structure["pages_paged"] = True
+        return structure
+
+    @app.get("/documents/{document_id}/pages/{page_index}")
+    def get_structure_page(document_id: str, page_index: int) -> dict[str, Any]:
+        document = app.state.store.get_document(document_id)
+        if document is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        if not document["structure_json"]:
+            raise HTTPException(status_code=409, detail="Document has not been analyzed yet.")
+        structure = json.loads(document["structure_json"])
+        if page_index < 0 or page_index >= int(structure.get("page_count", 0)):
+            raise HTTPException(status_code=404, detail="Page not found.")
+        job_id = structure.get("job_id")
+        if not job_id:
+            page = (structure.get("pages") or [])
+            found = next((item for item in page if item.get("page_index") == page_index), None)
+        else:
+            checkpoint = app.state.store.get_page_result(job_id, page_index)
+            found = checkpoint.get("result") if checkpoint else None
+        if found is None:
+            raise HTTPException(status_code=404, detail="Page result not found.")
+        return found
+
     @app.get("/documents/{document_id}/structure")
     def get_structure(document_id: str) -> dict[str, Any]:
         document = app.state.store.get_document(document_id)
@@ -953,7 +1020,14 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Document not found.")
         if not document["structure_json"]:
             raise HTTPException(status_code=409, detail="Document has not been analyzed yet.")
-        return json.loads(document["structure_json"])
+        structure = json.loads(document["structure_json"])
+        if structure.get("pages_paged") and structure.get("job_id"):
+            structure["pages"] = [
+                (app.state.store.get_page_result(structure["job_id"], index) or {}).get("result")
+                for index in range(int(structure["page_count"]))
+            ]
+            structure["pages"] = [page for page in structure["pages"] if page is not None]
+        return structure
 
     @app.delete("/documents/{document_id}", status_code=204)
     def delete_document(document_id: str) -> Response:
@@ -977,6 +1051,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         ("/v1/jobs/{job_id}/retry", retry_job, ["POST"], 202),
         ("/v1/jobs/{job_id}/cancel", cancel_job, ["POST"], 202),
         ("/v1/documents/{document_id}/structure", get_structure, ["GET"], 200),
+        ("/v1/documents/{document_id}/structure/manifest", get_structure_manifest, ["GET"], 200),
+        ("/v1/documents/{document_id}/pages/{page_index}", get_structure_page, ["GET"], 200),
         ("/v1/documents/{document_id}", delete_document, ["DELETE"], 204),
     ]
     for path, endpoint, methods, status_code in versioned_routes:
