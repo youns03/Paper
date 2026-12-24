@@ -938,10 +938,16 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         return {"authenticated": True}
 
     @app.post("/documents", status_code=201)
-    async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
+    async def upload_document(
+        file: UploadFile = File(...),
+        enhanced_pages: list[UploadFile] | None = File(default=None),
+    ) -> dict[str, Any]:
         document_id = str(uuid.uuid4())
         temp_path = app.state.store.upload_dir / f"{document_id}.upload"
         final_path: Path | None = None
+        enhanced_dir = app.state.store.enhanced_page_dir(document_id)
+        enhanced_records: list[dict[str, Any]] = []
+        enhanced_total_bytes = 0
         size = 0
         try:
             with temp_path.open("wb") as target:
@@ -969,7 +975,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                     raise HTTPException(status_code=422, detail="PDF is damaged or cannot be opened.") from exc
                 if page_count < 1 or page_count > MAX_PAGES:
                     raise HTTPException(status_code=422, detail=f"PDF page count must be between 1 and {MAX_PAGES}.")
-            elif header.startswith(b"\x89PNG\r\n\x1a\n") or header.startswith(b"\xff\xd8\xff") or header[:4] in {b"II*\x00", b"MM\x00*"}:
+            elif header.startswith(b"\\x89PNG\\r\\n\\x1a\\n") or header.startswith(b"\\xff\\xd8\\xff") or header[:4] in {b"II*\\x00", b"MM\\x00*"}:
                 media_type, suffix = "image/*", ".img"
                 try:
                     with Image.open(temp_path) as image:
@@ -981,10 +987,73 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                     raise HTTPException(status_code=422, detail="Image is damaged or unsupported.") from exc
                 file_extension = Path(file.filename or "").suffix.lower()
                 if file_extension not in SUPPORTED_IMAGE_SUFFIXES:
-                    file_extension = ".png" if header.startswith(b"\x89PNG") else ".jpg"
+                    file_extension = ".png" if header.startswith(b"\\x89PNG") else ".jpg"
                 suffix = file_extension
             else:
                 raise HTTPException(status_code=415, detail="Only valid PDF, PNG, JPEG, and TIFF files are supported.")
+
+            seen_page_indices: set[int] = set()
+            for enhanced_upload in enhanced_pages or []:
+                safe_name = Path(enhanced_upload.filename or "").name
+                match = re.fullmatch(r"page_(\\d+)\\.(png|jpg|jpeg)", safe_name, flags=re.IGNORECASE)
+                if match is None:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Enhanced page images must be named page_<index>.png or page_<index>.jpg.",
+                    )
+                page_index = int(match.group(1))
+                if page_index < 0 or page_index >= page_count:
+                    raise HTTPException(status_code=422, detail="Enhanced page index is outside the document.")
+                if page_index in seen_page_indices:
+                    raise HTTPException(status_code=422, detail="Duplicate enhanced page index.")
+                seen_page_indices.add(page_index)
+
+                image_suffix = Path(safe_name).suffix.lower()
+                image_temp = enhanced_dir / f".page_{page_index}.upload"
+                image_path = enhanced_dir / f"page_{page_index}{image_suffix}"
+                enhanced_dir.mkdir(parents=True, exist_ok=True)
+                image_size = 0
+                with image_temp.open("wb") as target:
+                    while chunk := await enhanced_upload.read(1024 * 1024):
+                        image_size += len(chunk)
+                        enhanced_total_bytes += len(chunk)
+                        if enhanced_total_bytes > MAX_ENHANCED_UPLOAD_BYTES:
+                            raise HTTPException(
+                                status_code=413,
+                                detail="Enhanced page images exceed the configured total upload limit.",
+                            )
+                        target.write(chunk)
+
+                with image_temp.open("rb") as source:
+                    image_header = source.read(16)
+                is_png = image_header.startswith(b"\\x89PNG\\r\\n\\x1a\\n")
+                is_jpeg = image_header.startswith(b"\\xff\\xd8\\xff")
+                if not ((image_suffix == ".png" and is_png) or (image_suffix in {".jpg", ".jpeg"} and is_jpeg)):
+                    raise HTTPException(
+                        status_code=415,
+                        detail="Enhanced page image content does not match its PNG/JPEG extension.",
+                    )
+                try:
+                    with Image.open(image_temp) as image:
+                        image.verify()
+                    with Image.open(image_temp) as image:
+                        image.load()
+                        if image.width < 1 or image.height < 1:
+                            raise ValueError("Empty image dimensions.")
+                except Exception as exc:
+                    raise HTTPException(status_code=422, detail="Enhanced page image is damaged or unsupported.") from exc
+
+                image_temp.replace(image_path)
+                enhanced_records.append(
+                    {
+                        "document_id": document_id,
+                        "page_index": page_index,
+                        "path": str(image_path),
+                        "media_type": "image/png" if image_suffix == ".png" else "image/jpeg",
+                        "size_bytes": image_size,
+                        "created_at": utc_now(),
+                    }
+                )
 
             final_path = app.state.store.upload_dir / f"{document_id}{suffix}"
             temp_path.replace(final_path)
@@ -997,20 +1066,24 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 "page_count": page_count,
                 "created_at": utc_now(),
             }
-            app.state.store.add_document(record)
+            app.state.store.add_document(record, enhanced_records)
             return public_document(record)
         except HTTPException:
             temp_path.unlink(missing_ok=True)
             if final_path is not None:
                 final_path.unlink(missing_ok=True)
+            shutil.rmtree(enhanced_dir, ignore_errors=True)
             raise
         except Exception as exc:
             temp_path.unlink(missing_ok=True)
             if final_path is not None:
                 final_path.unlink(missing_ok=True)
+            shutil.rmtree(enhanced_dir, ignore_errors=True)
             raise HTTPException(status_code=500, detail="Could not safely store the uploaded document.") from exc
         finally:
             await file.close()
+            for enhanced_upload in enhanced_pages or []:
+                await enhanced_upload.close()
 
     @app.get("/documents/{document_id}")
     def get_document(document_id: str) -> dict[str, Any]:
