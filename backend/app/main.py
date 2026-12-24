@@ -991,7 +991,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                     raise HTTPException(status_code=422, detail="PDF is damaged or cannot be opened.") from exc
                 if page_count < 1 or page_count > MAX_PAGES:
                     raise HTTPException(status_code=422, detail=f"PDF page count must be between 1 and {MAX_PAGES}.")
-            elif header.startswith(b"\\x89PNG\\r\\n\\x1a\\n") or header.startswith(b"\\xff\\xd8\\xff") or header[:4] in {b"II*\\x00", b"MM\\x00*"}:
+            elif header.startswith(b"\x89PNG\r\n\x1a\n") or header.startswith(b"\xff\xd8\xff") or header[:4] in {b"II*\x00", b"MM\x00*"}:
                 media_type, suffix = "image/*", ".img"
                 try:
                     with Image.open(temp_path) as image:
@@ -1003,7 +1003,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                     raise HTTPException(status_code=422, detail="Image is damaged or unsupported.") from exc
                 file_extension = Path(file.filename or "").suffix.lower()
                 if file_extension not in SUPPORTED_IMAGE_SUFFIXES:
-                    file_extension = ".png" if header.startswith(b"\\x89PNG") else ".jpg"
+                    file_extension = ".png" if header.startswith(b"\x89PNG") else ".jpg"
                 suffix = file_extension
             else:
                 raise HTTPException(status_code=415, detail="Only valid PDF, PNG, JPEG, and TIFF files are supported.")
@@ -1042,8 +1042,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
                 with image_temp.open("rb") as source:
                     image_header = source.read(16)
-                is_png = image_header.startswith(b"\\x89PNG\\r\\n\\x1a\\n")
-                is_jpeg = image_header.startswith(b"\\xff\\xd8\\xff")
+                is_png = image_header.startswith(b"\x89PNG\r\n\x1a\n")
+                is_jpeg = image_header.startswith(b"\xff\xd8\xff")
                 if not ((image_suffix == ".png" and is_png) or (image_suffix in {".jpg", ".jpeg"} and is_jpeg)):
                     raise HTTPException(
                         status_code=415,
