@@ -78,7 +78,9 @@ data class UserPrefs(
     val defaultMode: ReconstructionMode = ReconstructionMode.HYBRID_MODERN,
     val defaultTemplate: TemplateId = TemplateId.MODERN_PRO,
     /** Normalized backend base URL (always ends with `/`); see [normalizeBackendBaseUrl]. */
-    val backendBaseUrl: String = DEFAULT_BACKEND_BASE_URL
+    val backendBaseUrl: String = DEFAULT_BACKEND_BASE_URL,
+    /** Decrypted in memory only; encrypted with Android Keystore at rest. */
+    val backendApiToken: String = ""
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -88,6 +90,7 @@ class UserPreferencesRepository(private val context: Context) {
         val DEFAULT_MODE = stringPreferencesKey("default_reconstruction_mode")
         val DEFAULT_TEMPLATE = stringPreferencesKey("default_template")
         val BACKEND_BASE_URL = stringPreferencesKey("backend_base_url")
+        val BACKEND_API_TOKEN = stringPreferencesKey("backend_api_token_encrypted")
     }
 
     val prefsFlow: Flow<UserPrefs> = context.dataStore.data.map { p ->
@@ -104,7 +107,8 @@ class UserPreferencesRepository(private val context: Context) {
             } ?: TemplateId.MODERN_PRO,
             backendBaseUrl = p[Keys.BACKEND_BASE_URL]
                 ?.let { normalizeBackendBaseUrl(it) }
-                ?: DEFAULT_BACKEND_BASE_URL
+                ?: DEFAULT_BACKEND_BASE_URL,
+            backendApiToken = BackendTokenCipher.decrypt(p[Keys.BACKEND_API_TOKEN])
         )
     }
 
@@ -132,5 +136,18 @@ class UserPreferencesRepository(private val context: Context) {
         val normalized = normalizeBackendBaseUrl(rawUrl) ?: return false
         context.dataStore.edit { it[Keys.BACKEND_BASE_URL] = normalized }
         return true
+    }
+
+    /** Stores the bearer token encrypted by a non-exportable Android Keystore key. */
+    suspend fun setBackendApiToken(rawToken: String): Boolean {
+        return runCatching {
+            context.dataStore.edit { prefs ->
+                if (rawToken.isBlank()) {
+                    prefs.remove(Keys.BACKEND_API_TOKEN)
+                } else {
+                    prefs[Keys.BACKEND_API_TOKEN] = BackendTokenCipher.encrypt(rawToken.trim())
+                }
+            }
+        }.isSuccess
     }
 }
