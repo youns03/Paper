@@ -67,6 +67,49 @@ def test_upload_analyze_and_fetch_real_pdf_text(tmp_path: Path) -> None:
     assert not any("placeholder" in block["text"].lower() for block in blocks)
 
 
+def test_extracts_editable_table_from_digital_pdf(tmp_path: Path) -> None:
+    source = tmp_path / "table.pdf"
+    pdf = fitz.open()
+    page = pdf.new_page(width=595, height=842)
+
+    verticals = [60, 260, 460]
+    horizontals = [120, 170, 220]
+    for x in verticals:
+        page.draw_line((x, horizontals[0]), (x, horizontals[-1]), color=(0, 0, 0), width=1)
+    for y in horizontals:
+        page.draw_line((verticals[0], y), (verticals[-1], y), color=(0, 0, 0), width=1)
+
+    page.insert_text((80, 151), "Item", fontsize=12)
+    page.insert_text((280, 151), "Amount", fontsize=12)
+    page.insert_text((80, 201), "Paper", fontsize=12)
+    page.insert_text((280, 201), "125", fontsize=12)
+    pdf.save(source)
+    pdf.close()
+
+    client = TestClient(create_app(tmp_path / "server-data"))
+    with source.open("rb") as pdf_file:
+        uploaded = client.post(
+            "/v1/documents",
+            files={"file": ("table.pdf", pdf_file, "application/pdf")},
+        )
+    assert uploaded.status_code == 201, uploaded.text
+
+    document_id = uploaded.json()["id"]
+    job = client.post(f"/v1/documents/{document_id}/analysis-jobs").json()
+    completed = wait_for_job(client, job["id"])
+    assert completed["status"] == "completed", completed
+
+    structure = client.get(f"/v1/documents/{document_id}/structure").json()
+    blocks = structure["pages"][0]["blocks"]
+    tables = [block for block in blocks if block["type"] == "table"]
+    assert len(tables) == 1, blocks
+    assert tables[0]["source"] == "digital_pdf_table"
+    assert tables[0]["table_data"]["rows"] == [
+        ["Item", "Amount"],
+        ["Paper", "125"],
+    ]
+
+
 def test_rejects_file_with_pdf_extension_but_invalid_content(tmp_path: Path) -> None:
     client = TestClient(create_app(tmp_path / "server-data"))
     response = client.post(
