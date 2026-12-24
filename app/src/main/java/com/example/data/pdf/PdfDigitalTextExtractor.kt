@@ -58,6 +58,14 @@ object PdfDigitalTextExtractor {
         return count >= MIN_MEANINGFUL_CHARACTERS
     }
 
+    /**
+     * The bitmap classifier samples roughly 32k pixels per page. A zero/near-zero ink ratio is
+     * treated as blank only when the selectable PDF text layer also has no meaningful text.
+     * Keep this threshold very low so faint scans are sent to image OCR rather than discarded.
+     */
+    internal fun isEffectivelyBlankPage(inkDensity: Float): Boolean =
+        inkDensity.isFinite() && inkDensity <= 0.00005f
+
     internal fun detectLanguage(text: String): String {
         if (text.any { it.code in 0x0600..0x06FF || it.code in 0x0750..0x077F ||
                 it.code in 0x08A0..0x08FF || it.code in 0xFB50..0xFDFF || it.code in 0xFE70..0xFEFF

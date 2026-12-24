@@ -329,9 +329,10 @@ class ProjectRepository(
 
             // PDFBox reads the embedded text layer once for the whole file using bounded
             // heap memory and temporary-file buffering. Unreadable PDFs fall back to Gemini OCR.
-            val localTextByPage = runCatching {
+            val localTextByPage = try {
                 PdfDigitalTextExtractor.extract(context, File(doc.originalFilePath))
-            }.getOrElse {
+            } catch (_: Exception) {
+                // A PDFBox parsing limitation must not block the image-OCR fallback.
                 emptyMap()
             }
 
@@ -344,20 +345,30 @@ class ProjectRepository(
             ) { rendered ->
                 // Tables, charts, mixed-image pages, and scanned pages stay on the Gemini path.
                 // The local text layer is only accepted for pages classified as regular digital text.
-                val localBlocks = if (rendered.classifiedType == PageType.DIGITAL_TEXT) {
+                val candidateBlocks = if (rendered.classifiedType == PageType.DIGITAL_TEXT) {
                     localTextByPage[rendered.pageIndex].orEmpty()
-                        .takeIf(PdfDigitalTextExtractor::hasUsableText)
-                        .orEmpty()
                 } else {
                     emptyList()
                 }
-                val isLocallyComplete = localBlocks.isNotEmpty()
+                val localBlocks = candidateBlocks.takeIf(PdfDigitalTextExtractor::hasUsableText).orEmpty()
+                val hasSelectableText = localBlocks.isNotEmpty()
+                val isBlankPage = !hasSelectableText &&
+                    PdfDigitalTextExtractor.isEffectivelyBlankPage(rendered.inkDensity)
+                val isLocallyComplete = hasSelectableText || isBlankPage
+
+                // If the bitmap looks text-like but PDFBox could not find a selectable layer,
+                // treat it as a scan instead of silently skipping enhancement and cloud OCR.
+                val effectivePageType = when {
+                    isLocallyComplete -> PageType.DIGITAL_TEXT
+                    rendered.classifiedType == PageType.DIGITAL_TEXT -> PageType.SCANNED_IMAGE
+                    else -> rendered.classifiedType
+                }
                 pages.add(
                     DocumentPage(
                         pageIndex = rendered.pageIndex,
                         widthPx = rendered.widthPx,
                         heightPx = rendered.heightPx,
-                        pageType = rendered.classifiedType,
+                        pageType = effectivePageType,
                         detectedLanguages = doc.metadata.detectedLanguages,
                         originalImagePath = rendered.bitmapPath,
                         enhancedImagePath = rendered.bitmapPath,
@@ -382,7 +393,7 @@ class ProjectRepository(
                 StageId.ANALYZE_PAGES,
                 StageStatus.COMPLETED,
                 1f,
-                "تم تحليل ${pages.size} صفحة؛ استُخرج النص محليًا من $localPageCount صفحة",
+                "تم تحليل ${pages.size} صفحة؛ اكتمل محليًا النص الرقمي والصفحات الفارغة في $localPageCount صفحة",
                 System.currentTimeMillis() - t0
             )
             saveDocument(doc, status = "PROCESSING")

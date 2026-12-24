@@ -34,6 +34,18 @@ class PdfDigitalTextExtractorTest {
     }
 
     @Test
+    fun trulyBlankRenderedPageCanBeCompletedLocally() {
+        assertTrue(PdfDigitalTextExtractor.isEffectivelyBlankPage(0f))
+        assertTrue(PdfDigitalTextExtractor.isEffectivelyBlankPage(0.00004f))
+    }
+
+    @Test
+    fun faintScannedPageIsNotDiscardedAsBlank() {
+        assertFalse(PdfDigitalTextExtractor.isEffectivelyBlankPage(0.001f))
+        assertFalse(PdfDigitalTextExtractor.isEffectivelyBlankPage(Float.NaN))
+    }
+
+    @Test
     fun meaningfulSelectableTextCanSkipCloudOcr() {
         assertTrue(
             PdfDigitalTextExtractor.hasUsableText(
