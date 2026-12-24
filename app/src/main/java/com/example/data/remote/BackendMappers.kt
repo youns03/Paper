@@ -7,6 +7,7 @@ import com.example.domain.model.BoundingBox
 import com.example.domain.model.DocumentBlock
 import com.example.domain.model.PageType
 import com.example.domain.model.TextDirection
+import com.example.domain.model.TableData
 
 /**
  * Conversion from backend wire DTOs to the app's domain models.
@@ -85,6 +86,13 @@ object BackendMappers {
                 alignment = BlockAlignment.START,
                 direction = direction
             ),
+            tableData = block.tableData?.let { table ->
+                TableData(
+                    rows = table.rows,
+                    hasHeaderRow = table.hasHeaderRow,
+                    isRtl = table.isRtl
+                )
+            },
             sourceNote = block.source.ifBlank { "backend" }
         )
     }
