@@ -25,6 +25,11 @@ data class BackendHealth(
 )
 
 @JsonClass(generateAdapter = true)
+data class BackendSession(
+    val authenticated: Boolean = false
+)
+
+@JsonClass(generateAdapter = true)
 data class BackendDocument(
     val id: String = "",
     val filename: String = "",
