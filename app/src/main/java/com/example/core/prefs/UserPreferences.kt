@@ -17,13 +17,10 @@ import java.net.URI
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "waraq_prefs")
 
 /**
- * Default backend URL used when the user has not configured one yet.
- * This is the Android emulator's alias for the host machine running the
- * FastAPI backend (`uvicorn app.main:app --host 0.0.0.0 --port 8000`).
- * On a physical device, set the LAN address of the backend host or an
- * HTTPS production URL in Settings.
+ * No backend is bundled with the Android APK. Require an explicit reachable
+ * URL instead of silently using 10.0.2.2, which works only in the emulator.
  */
-const val DEFAULT_BACKEND_BASE_URL: String = "http://10.0.2.2:8000/"
+const val DEFAULT_BACKEND_BASE_URL: String = ""
 
 /** Hosts for which plain HTTP is acceptable (local development only). */
 private val LOCAL_DEV_HOSTS: Set<String> = setOf(
