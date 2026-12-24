@@ -702,6 +702,7 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                                 progress=0.05 + 0.9 * (index + 1) / max(total_pages, 1),
                                 stage=f"page:{index + 1}/{total_pages} (restored)",
                             )
+                            page.close()
                             continue
                         try:
                             width, height = float(page.width), float(page.height)
@@ -773,6 +774,9 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                             progress=0.05 + 0.9 * (index + 1) / max(total_pages, 1),
                             stage=f"page:{index + 1}/{total_pages}",
                         )
+                        # pdfplumber caches parsed layout/character objects on each Page.
+                        # Release them immediately so memory does not grow with page count.
+                        page.close()
                 finally:
                     render_pdf.close()
         else:
