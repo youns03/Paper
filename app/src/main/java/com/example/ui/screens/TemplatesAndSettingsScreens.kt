@@ -390,6 +390,14 @@ private fun GeminiApiSettingsCard(
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
+                "تنبيه شروط Google والخصوصية: عند إتاحة تطبيق Gemini لمستخدمين في المملكة المتحدة أو المنطقة الاقتصادية الأوروبية أو سويسرا، تشترط شروط Google ربط المشروع بحساب Cloud Billing نشط. الرسوم الفعلية تعتمد على الاستهلاك والحصة المتاحة.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error
+            )
+            Text(
+                "في الحصة المجانية خارج تلك المناطق، قد تستخدم Google محتوى الطلبات لتحسين خدماتها وقد يراجعه مراجعون بشريون. لا ترسل مستندات سرية أو حساسة عبر الحصة المجانية. راجع شروط بلدك وسياسة Google قبل الاستخدام.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
                 "المفتاح مشفر في التخزين المحلي بمفتاح Android Keystore، لكنه يظل سرًا على جهازك وليس مناسبًا لمشاركته مع الآخرين. لا ترسله لأي شخص.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
             )
