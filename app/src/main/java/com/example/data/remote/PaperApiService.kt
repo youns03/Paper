@@ -33,6 +33,10 @@ interface PaperApiService {
     @GET("health")
     suspend fun health(): BackendHealth
 
+    /** Protected probe that verifies the configured Bearer token. */
+    @GET("v1/session")
+    suspend fun session(): BackendSession
+
     @Multipart
     @POST("v1/documents")
     suspend fun uploadDocument(
