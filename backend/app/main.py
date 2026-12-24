@@ -588,6 +588,13 @@ def render_pdf_page(
         page.close()
 
 
+def load_enhanced_page_image(path: str | Path) -> Image.Image:
+    """Load a validated Android enhancement as an independent RGB image."""
+    with Image.open(path) as image:
+        image.load()
+        return image.convert("RGB")
+
+
 def ocr_image(image: Image.Image, page_index: int, requested: list[str]) -> list[dict[str, Any]]:
     languages = "+".join(requested) if requested else OCR_LANGUAGES
     try:
@@ -670,6 +677,7 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
         store.update_job(job_id, status="running", progress=0.02, stage="inspect")
         store.ensure_job_pages(job_id, document_id)
         path = Path(document["path"])
+        enhanced_page_images = store.get_enhanced_page_images(document_id)
         total_pages = int(document["page_count"])
         # Keep inline results only for small documents to preserve the legacy API contract.
         # Long documents keep page payloads solely in SQLite checkpoints and expose page APIs.
@@ -711,7 +719,18 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                             )
                             has_native_table = any(block["type"] == "table" for block in text_blocks)
                             if extracted_characters < 12 and not has_native_table:
-                                image = render_pdf_page(render_pdf, index, scale=2.0)
+                                enhanced_path = enhanced_page_images.get(index)
+                                image: Image.Image | None = None
+                                if enhanced_path and Path(enhanced_path).is_file():
+                                    # Prefer the image already enhanced on Android. If it
+                                    # was removed/corrupted after upload, fall back to a
+                                    # fresh PDFium render instead of failing the page.
+                                    try:
+                                        image = load_enhanced_page_image(enhanced_path)
+                                    except Exception:
+                                        image = None
+                                if image is None:
+                                    image = render_pdf_page(render_pdf, index, scale=2.0)
                                 try:
                                     text_blocks = ocr_image(image, index, requested_languages)
                                 finally:
@@ -763,10 +782,22 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
             if checkpoint and checkpoint["status"] == "completed" and checkpoint.get("result"):
                 page_result = checkpoint["result"]
             else:
-                with Image.open(path) as image:
-                    image.load()
+                enhanced_path = enhanced_page_images.get(0)
+                image: Image.Image | None = None
+                if enhanced_path and Path(enhanced_path).is_file():
+                    try:
+                        image = load_enhanced_page_image(enhanced_path)
+                    except Exception:
+                        image = None
+                if image is None:
+                    with Image.open(path) as original_image:
+                        original_image.load()
+                        image = original_image.convert("RGB")
+                try:
                     width, height = image.size
                     blocks = ocr_image(image, 0, requested_languages)
+                finally:
+                    image.close()
                 page_result = {
                     "id": str(uuid.uuid4()),
                     "page_index": 0,
