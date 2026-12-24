@@ -26,7 +26,7 @@ MAX_ENHANCED_UPLOAD_BYTES = int(
     os.getenv("PAPER_MAX_ENHANCED_UPLOAD_BYTES", 250 * 1024 * 1024)
 )
 MAX_PAGES = int(os.getenv("PAPER_MAX_PAGES", "500"))
-OCR_LANGUAGES = os.getenv("PAPER_OCR_LANGUAGES", "ara+fra+eng")
+OCR_LANGUAGES = os.getenv("PAPER_OCR_LANGUAGES", "ara")
 SUPPORTED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 SUPPORTED_OCR_LANGUAGES = {"ara", "fra", "eng"}
 Image.MAX_IMAGE_PIXELS = 100_000_000
@@ -166,7 +166,7 @@ class Store:
     def create_job(self, document_id: str, requested_languages: list[str] | None = None) -> str:
         job_id = str(uuid.uuid4())
         now = utc_now()
-        languages = ",".join(requested_languages or ["ara", "fra", "eng"])
+        languages = ",".join(requested_languages or ["ara"])
         with self.connect() as db:
             db.execute(
                 "INSERT INTO jobs (id, document_id, languages, status, progress, stage, created_at, updated_at) "
@@ -883,7 +883,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                     continue
                 requested = [
                     part.strip().lower()
-                    for part in str(job.get("languages") or "ara,fra,eng").split(",")
+                    for part in str(job.get("languages") or "ara").split(",")
                     if part.strip().lower() in SUPPORTED_OCR_LANGUAGES
                 ] or ["ara", "fra", "eng"]
                 try:
@@ -1109,7 +1109,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         return public_document(document)
 
     @app.post("/documents/{document_id}/analyze", status_code=202)
-    def analyze(document_id: str, languages: str = "ara,fra,eng") -> dict[str, Any]:
+    def analyze(document_id: str, languages: str = "ara") -> dict[str, Any]:
         document = app.state.store.get_document(document_id)
         if document is None:
             raise HTTPException(status_code=404, detail="Document not found.")
@@ -1117,7 +1117,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         if latest and latest["status"] in {"queued", "running", "completed", "completed_with_errors"}:
             return latest
         requested = [part.strip().lower() for part in languages.split(",") if part.strip().lower() in SUPPORTED_OCR_LANGUAGES]
-        requested = requested[:3] or ["ara", "fra", "eng"]
+        requested = requested[:3] or ["ara"]
         job_id = app.state.store.create_job(document_id, requested)
         return app.state.store.get_job(job_id) or {"id": job_id, "status": "queued"}
 
