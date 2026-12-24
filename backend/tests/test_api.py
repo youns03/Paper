@@ -225,6 +225,20 @@ def test_api_token_protects_document_routes(monkeypatch: pytest.MonkeyPatch, tmp
     assert client.get("/v1/session").status_code == 401
 
 
+def test_require_auth_fails_closed_when_secret_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("PAPER_API_TOKEN", raising=False)
+    monkeypatch.setenv("PAPER_REQUIRE_AUTH", "1")
+    client = TestClient(create_app(tmp_path / "server-data"))
+
+    assert client.get("/health").status_code == 200
+    protected = client.get("/v1/documents/missing")
+    assert protected.status_code == 500
+    assert "PAPER_API_TOKEN" in protected.json()["detail"]
+
+
 def test_worker_recovery_reuses_completed_page_checkpoint(tmp_path: Path) -> None:
     source = tmp_path / "restart.pdf"
     page_width, page_height = A4
