@@ -340,3 +340,76 @@ def test_tesseract_ocr_returns_text_confidence_and_normalized_coordinates() -> N
     assert 0 < blocks[0]["confidence"] <= 1
     assert len(blocks[0]["bbox"]) == 4
     assert all(0 <= coordinate <= 1 for coordinate in blocks[0]["bbox"])
+
+
+def test_arabic_tesseract_ocr_returns_rtl_blocks_and_confidence() -> None:
+    import pytesseract
+
+    if "ara" not in pytesseract.get_languages(config=""):
+        pytest.skip("Arabic Tesseract trained data is not installed.")
+
+    image = Image.new("RGB", (2400, 520), (245, 245, 245))
+    draw = ImageDraw.Draw(image)
+    font_path = Path(__file__).parents[2] / "app/src/main/res/font/ibm_plex_sans_arabic.ttf"
+    font = ImageFont.truetype(str(font_path), 92)
+    draw.text(
+        (2260, 150),
+        "هذا اختبار للتعرف على النص العربي والأرقام ١٢٣٤٥",
+        fill=(35, 35, 35),
+        font=font,
+        anchor="ra",
+        direction="rtl",
+        language="ar",
+    )
+
+    blocks = ocr_image(image, 0, ["ara"])
+    assert blocks, "Arabic OCR returned no text blocks."
+    assert any(any("\\u0600" <= char <= "\\u06ff" for char in block["text"]) for block in blocks)
+    assert all(block["direction"] == "rtl" for block in blocks)
+    assert all(0 < block["confidence"] <= 1 for block in blocks)
+
+
+def test_two_hundred_page_pdf_uses_paged_results_and_persists_each_page(tmp_path: Path) -> None:
+    source = tmp_path / "long-200-pages.pdf"
+    page_count = 200
+    pdf = canvas.Canvas(str(source), pagesize=A4)
+    pdf.setFont("Helvetica", 11)
+    for index in range(page_count):
+        pdf.drawString(60, A4[1] - 80, f"Long document page {index + 1:03d} checkpoint verification.")
+        pdf.showPage()
+    pdf.save()
+
+    app = create_app(tmp_path / "server-data")
+    client = TestClient(app)
+    with source.open("rb") as pdf_file:
+        uploaded = client.post(
+            "/v1/documents",
+            files={"file": ("long-200-pages.pdf", pdf_file, "application/pdf")},
+        )
+    assert uploaded.status_code == 201, uploaded.text
+    document = uploaded.json()
+    assert document["page_count"] == page_count
+
+    job_id = app.state.store.create_job(document["id"], ["eng"])
+    analyze_document(app.state.store, document["id"], job_id, ["eng"])
+
+    completed = app.state.store.get_job(job_id)
+    assert completed["status"] == "completed", completed
+    assert completed["result"]["page_count"] == page_count
+    assert completed["result"]["pages_paged"] is True
+    assert completed["result"]["pages"] == []
+
+    manifest = client.get(f"/v1/documents/{document['id']}/structure/manifest")
+    assert manifest.status_code == 200, manifest.text
+    assert manifest.json()["page_count"] == page_count
+    assert manifest.json()["pages"] == []
+
+    last_page = client.get(f"/v1/documents/{document['id']}/pages/199")
+    assert last_page.status_code == 200, last_page.text
+    assert last_page.json()["page_index"] == 199
+    assert any("page 200" in block["text"].lower() for block in last_page.json()["blocks"])
+
+    # Legacy full-structure endpoint remains backwards compatible.
+    full = client.get(f"/v1/documents/{document['id']}/structure")
+    assert full.status_code == 200, full.text
+    assert len(full.json()["pages"]) == page_count
