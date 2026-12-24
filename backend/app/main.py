@@ -4,6 +4,8 @@ import asyncio
 import hmac
 import json
 import os
+import re
+import shutil
 import sqlite3
 import uuid
 from contextlib import asynccontextmanager, contextmanager
@@ -19,6 +21,9 @@ from fastapi.responses import JSONResponse
 from PIL import Image, ImageFile, ImageOps
 
 MAX_UPLOAD_BYTES = int(os.getenv("PAPER_MAX_UPLOAD_BYTES", 250 * 1024 * 1024))
+MAX_ENHANCED_UPLOAD_BYTES = int(
+    os.getenv("PAPER_MAX_ENHANCED_UPLOAD_BYTES", 100 * 1024 * 1024)
+)
 MAX_PAGES = int(os.getenv("PAPER_MAX_PAGES", "500"))
 OCR_LANGUAGES = os.getenv("PAPER_OCR_LANGUAGES", "ara+fra+eng")
 SUPPORTED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
@@ -80,6 +85,16 @@ class Store:
                     PRIMARY KEY(job_id, page_index),
                     FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE
                 );
+                CREATE TABLE IF NOT EXISTS document_page_images (
+                    document_id TEXT NOT NULL,
+                    page_index INTEGER NOT NULL,
+                    path TEXT NOT NULL,
+                    media_type TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(document_id, page_index),
+                    FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+                );
                 CREATE INDEX IF NOT EXISTS jobs_document_created
                     ON jobs(document_id, created_at DESC);
                 CREATE INDEX IF NOT EXISTS job_pages_status
@@ -104,13 +119,36 @@ class Store:
         finally:
             db.close()
 
-    def add_document(self, document: dict[str, Any]) -> None:
+    def add_document(
+        self,
+        document: dict[str, Any],
+        enhanced_page_images: list[dict[str, Any]] | None = None,
+    ) -> None:
         with self.connect() as db:
             db.execute(
                 "INSERT INTO documents (id, filename, media_type, path, size_bytes, page_count, created_at) "
                 "VALUES (:id, :filename, :media_type, :path, :size_bytes, :page_count, :created_at)",
                 document,
             )
+            if enhanced_page_images:
+                db.executemany(
+                    "INSERT INTO document_page_images "
+                    "(document_id, page_index, path, media_type, size_bytes, created_at) "
+                    "VALUES (:document_id, :page_index, :path, :media_type, :size_bytes, :created_at)",
+                    enhanced_page_images,
+                )
+
+    def enhanced_page_dir(self, document_id: str) -> Path:
+        return self.upload_dir / f"{document_id}.pages"
+
+    def get_enhanced_page_images(self, document_id: str) -> dict[int, str]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT page_index, path FROM document_page_images "
+                "WHERE document_id = ? ORDER BY page_index",
+                (document_id,),
+            ).fetchall()
+        return {int(row["page_index"]): str(row["path"]) for row in rows}
 
     def get_document(self, document_id: str) -> dict[str, Any] | None:
         with self.connect() as db:
@@ -352,7 +390,13 @@ class Store:
                     "Cancel or wait for active document jobs before deleting this document."
                 )
             document = dict(row)
-            # job_pages are removed by ON DELETE CASCADE after PRAGMA foreign_keys.
+            image_rows = db.execute(
+                "SELECT path FROM document_page_images WHERE document_id = ?",
+                (document_id,),
+            ).fetchall()
+            document["enhanced_page_paths"] = [str(item["path"]) for item in image_rows]
+            # Child job pages and enhanced-image rows are removed by their
+            # foreign keys after PRAGMA foreign_keys has been enabled.
             db.execute("DELETE FROM jobs WHERE document_id = ?", (document_id,))
             db.execute("DELETE FROM documents WHERE id = ?", (document_id,))
         return document
