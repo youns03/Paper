@@ -48,7 +48,7 @@ The host must provide the token securely. The image does not contain a productio
 - GET /health — public liveness probe.
 - GET /ready — public database readiness probe.
 - GET /v1/session — protected probe; returns authenticated=true only when the Bearer token is valid.
-- POST /v1/documents — upload PDF/PNG/JPEG/TIFF. Validates magic bytes and file contents; default size limit 250 MiB (PAPER_MAX_UPLOAD_BYTES) and page limit 500 (PAPER_MAX_PAGES).
+- POST /v1/documents — upload PDF/PNG/JPEG/TIFF, with optional repeated `enhanced_pages` image parts named `page_<index>.png` or `.jpg` from Android preprocessing. Validates magic bytes and file contents; default source-file size limit 250 MiB (PAPER_MAX_UPLOAD_BYTES), enhanced-page-image total limit 250 MiB (PAPER_MAX_ENHANCED_UPLOAD_BYTES), and page limit 500 (PAPER_MAX_PAGES).
 - POST /v1/documents/{id}/analysis-jobs?languages=ara,fra,eng — stores a queued job in SQLite and returns 202.
 - GET /v1/jobs/{id} — returns status, progress, stage, error, timestamps, and final structure when available.
 - POST /v1/jobs/{id}/cancel — cooperative cancellation checked between pages.
