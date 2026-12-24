@@ -330,8 +330,8 @@ private fun BackendSettingsCard(
                 color = MaterialTheme.colorScheme.primary
             )
             Text(
-                text = "عنوان خدمة Paper FastAPI المستخدمة في استخراج النص وOCR. " +
-                    "للمحاكي: http://10.0.2.2:8000 — وللإنتاج استخدم رابط https.",
+                text = "خدمة OCR تعمل على خادم منفصل وليست مضمّنة داخل التطبيق. يجب تشغيل Backend أولاً ثم إدخال عنوانه ورمز PAPER_API_TOKEN هنا. " +
+                    "للمحاكي فقط: http://10.0.2.2:8000 — على الهاتف الحقيقي استخدم IP الحاسوب داخل شبكة Wi‑Fi (نسخة Debug فقط) أو رابط HTTPS منشور.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
