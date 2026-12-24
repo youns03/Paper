@@ -2,12 +2,16 @@
 
 | Component | License | Distribution impact |
 |---|---|---|
-| FastAPI / Starlette | MIT | Permissive runtime dependency. |
-| Uvicorn | BSD-3-Clause | Permissive runtime dependency. |
-| python-multipart | Apache-2.0 | Permissive runtime dependency. |
+| FastAPI / Starlette | MIT | Preserve notices. |
+| Uvicorn | BSD-3-Clause | Preserve notices. |
+| python-multipart | Apache-2.0 | Preserve notices. |
+| pdfplumber | MIT | Permissive PDF text/table extraction dependency. |
+| pdfminer.six | MIT | Transitive PDF parsing dependency; preserve notices. |
+| pypdfium2 | Apache-2.0 / BSD-3-Clause | Binary wheels include PDFium and additional dependency notices; ship the notices from the selected wheel/build. |
+| PDFium | BSD-style license plus bundled dependency notices | Review the exact pypdfium2 wheel's bundled license directory for distribution. |
 | Pillow | HPND / Pillow License | Include the license notice when redistributing. |
-| pytesseract | Apache-2.0 | Python wrapper only; does not contain OCR weights. |
-| Tesseract OCR and `ara`, `fra`, `eng` trained data | Apache-2.0 | System packages must retain their notices. Accuracy is not guaranteed by the license. |
-| PyMuPDF | AGPL-3.0 or commercial | This is the blocking distribution decision. A closed-source or non-AGPL distribution must obtain the commercial license or replace the PDF engine after a quality/legal review. |
+| ReportLab (test fixtures) | BSD | Test-only fixture generation dependency in this repository's current requirements. |
+| pytesseract | BSD-3-Clause | Python wrapper only; does not contain OCR weights. |
+| Tesseract OCR and ara/fra/eng trained data | Apache-2.0 | System packages must retain their notices. |
 
-The repository does not bundle PaddleOCR, EasyOCR, Docling, MinerU, or model weights. Their licenses and model terms must be reviewed separately before adoption. No OCR accuracy claim is made by this inventory.
+PyMuPDF was removed from the runtime code and requirements to avoid its AGPL-3.0 / commercial dual-license distribution question. This is a technical dependency review, not legal advice. Verify all transitive and binary-wheel notices before shipping the backend.
