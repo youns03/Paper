@@ -74,3 +74,19 @@ jobs:
             echo "Gradle attempt $attempt failed; retrying in 20s..."
             sleep 20
           done
+      - name: Create ephemeral release keystore (validation only)
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/paper-ci-validation.jks
+          STORE_PASSWORD: ci-validation-store-password
+          KEY_PASSWORD: ci-validation-key-password
+        run: |
+          keytool -genkeypair -v -keystore "$KEYSTORE_PATH" -alias upload \
+            -keyalg RSA -keysize 2048 -validity 3650 \
+            -storepass "$STORE_PASSWORD" -keypass "$KEY_PASSWORD" \
+            -dname "CN=Paper CI Validation,O=Paper,C=US"
+      - name: Assemble release APK (validation only; never distribute)
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/paper-ci-validation.jks
+          STORE_PASSWORD: ci-validation-store-password
+          KEY_PASSWORD: ci-validation-key-password
+        run: ./gradlew :app:assembleRelease --stacktrace
