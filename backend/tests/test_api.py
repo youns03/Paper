@@ -370,7 +370,8 @@ def test_arabic_tesseract_ocr_returns_rtl_blocks_and_confidence() -> None:
 
     blocks = ocr_image(image, 0, ["ara"])
     assert blocks, "Arabic OCR returned no text blocks."
-    assert any(any("\\u0600" <= char <= "\\u06ff" for char in block["text"]) for block in blocks)
+    extracted = " ".join(block["text"] for block in blocks)
+    assert any(0x0600 <= ord(char) <= 0x06FF for char in extracted), extracted
     assert all(block["direction"] == "rtl" for block in blocks)
     assert all(0 < block["confidence"] <= 1 for block in blocks)
 
