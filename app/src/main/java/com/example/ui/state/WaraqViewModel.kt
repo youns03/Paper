@@ -66,8 +66,11 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     private val db = AppDatabase.getInstance(application)
     @Volatile
     private var currentBackendBaseUrl: String = com.example.core.prefs.DEFAULT_BACKEND_BASE_URL
+    @Volatile
+    private var currentBackendApiToken: String? = null
     private val aiRepo = BackendDocumentAiRepository(
-        baseUrlProvider = { currentBackendBaseUrl }
+        baseUrlProvider = { currentBackendBaseUrl },
+        apiTokenProvider = { currentBackendApiToken }
     )
     private val repo = ProjectRepository(application, db.projectDao(), aiRepo)
 
@@ -84,6 +87,7 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             prefsRepo.prefsFlow.collect { prefs ->
                 currentBackendBaseUrl = prefs.backendBaseUrl
+                currentBackendApiToken = prefs.backendApiToken.takeIf { it.isNotBlank() }
             }
         }
     }
@@ -191,6 +195,10 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun setBackendBaseUrl(rawUrl: String): Boolean =
         prefsRepo.setBackendBaseUrl(rawUrl)
 
+    /** Stores or clears the backend Bearer token using Android Keystore encryption. */
+    suspend fun setBackendApiToken(rawToken: String): Boolean =
+        prefsRepo.setBackendApiToken(rawToken)
+
     /**
      * Probes `GET /health` on the currently configured backend.
      * @return true when the backend answered with status "ok".
@@ -199,8 +207,11 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         val url = userPrefs.value.backendBaseUrl
         return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             runCatching {
-                val api = com.example.data.remote.PaperApiFactory.create(url)
-                kotlinx.coroutines.runBlocking { api.health() }.status == "ok"
+                val api = com.example.data.remote.PaperApiFactory.create(
+                    url,
+                    userPrefs.value.backendApiToken.takeIf { it.isNotBlank() }
+                )
+                api.health().status == "ok" && api.session().authenticated
             }.getOrDefault(false)
         }
     }
