@@ -13,7 +13,7 @@ services:
       PAPER_MAX_PAGES: ${PAPER_MAX_PAGES:-500}
       PAPER_OCR_LANGUAGES: ara+fra+eng
     ports:
-      - "127.0.0.1:${PAPER_PORT:-8000}:8000"
+      - "${PAPER_BIND_HOST:-127.0.0.1}:${PAPER_PORT:-8000}:8000"
     volumes:
       - paper_data:/var/lib/paper
     read_only: true
