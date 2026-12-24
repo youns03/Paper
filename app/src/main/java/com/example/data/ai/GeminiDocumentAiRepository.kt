@@ -166,7 +166,7 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
         - Copy exactly what is visible. Never summarize, translate, paraphrase, spell-correct, normalize or invent text.
         - Arabic is first-class: preserve every character, hamza form, taa marbuta, alif maqsura, diacritics/tashkeel and punctuation. Never reverse Arabic character order.
         - Preserve French, English, mixed-language text, numerals, dates, amounts, identifiers, footnotes, headers and footers.
-        - Set direction RTL for Arabic and LTR for French/English. Preserve logical reading order, including multi-column layouts.
+        - Set language to exactly one of ar, fr, en when identifiable. Set direction RTL for Arabic and LTR for French/English. Preserve logical reading order, including multi-column layouts.
         - Detect tables as TABLE blocks. Preserve every row and cell in table_rows, including empty cells; do not flatten tables into prose.
         - Split content into headings, paragraphs, lists, quotes, tables, headers, footers and footnotes.
         - bbox is [left,top,right,bottom], normalized to 0..1. confidence is an estimate, not a calibrated probability.
@@ -202,7 +202,9 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
         val schema = JSONObject().put("type", "object").put("additionalProperties", false)
             .put("properties", JSONObject().put("pages", JSONObject().put("type", "array").put("items", page)))
             .put("required", JSONArray(listOf("pages")))
-        return JSONObject().put("type", "text").put("mime_type", "application/json").put("schema", schema)
+        return JSONArray().put(
+            JSONObject().put("type", "text").put("mime_type", "application/json").put("schema", schema)
+        )
     }
 
     private fun parsePages(raw: String): Map<Int, List<DocumentBlock>> {
@@ -302,9 +304,13 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
         input: JSONArray,
         format: JSONObject? = null
     ): String {
-        val body=JSONObject().put("model",DEFAULT_MODEL).put("input",input)
+        val body=JSONObject()
+            .put("model", DEFAULT_MODEL)
+            .put("input", input)
+            .put("store", false)
         if (format != null) body.put("response_format",format)
         val request=Request.Builder().url(URL).header("x-goog-api-key",key)
+            .header("Api-Revision", "2026-05-20")
             .header("Content-Type","application/json")
             .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
         var last: Exception?=null
@@ -336,14 +342,36 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
     }
 
     private fun extractOutput(root: JSONObject): String {
-        val output=root.optJSONArray("output") ?: return ""
-        val text=StringBuilder()
+        // Interactions API returns model text in steps[].content[].
+        val text = StringBuilder()
+        val steps = root.optJSONArray("steps")
+        if (steps != null) {
+            for (i in 0 until steps.length()) {
+                val step = steps.optJSONObject(i) ?: continue
+                if (!step.optString("type").equals("model_output", ignoreCase = true)) continue
+                val content = step.optJSONArray("content") ?: continue
+                for (j in 0 until content.length()) {
+                    val value = content.optJSONObject(j)?.optString("text").orEmpty()
+                    if (value.isNotBlank()) {
+                        if (text.isNotEmpty()) text.append('\n')
+                        text.append(value)
+                    }
+                }
+            }
+        }
+        if (text.isNotEmpty()) return text.toString()
+
+        // Defensive fallback for alternate response wrappers.
+        val output = root.optJSONArray("output") ?: return ""
         for (i in 0 until output.length()) {
-            val item=output.optJSONObject(i) ?: continue
-            val content=item.optJSONArray("content") ?: item.optJSONArray("parts") ?: continue
+            val item = output.optJSONObject(i) ?: continue
+            val content = item.optJSONArray("content") ?: item.optJSONArray("parts") ?: continue
             for (j in 0 until content.length()) {
-                val value=content.optJSONObject(j)?.optString("text").orEmpty()
-                if (value.isNotBlank()) { if (text.isNotEmpty()) text.append('\n'); text.append(value) }
+                val value = content.optJSONObject(j)?.optString("text").orEmpty()
+                if (value.isNotBlank()) {
+                    if (text.isNotEmpty()) text.append('\n')
+                    text.append(value)
+                }
             }
         }
         return text.toString()

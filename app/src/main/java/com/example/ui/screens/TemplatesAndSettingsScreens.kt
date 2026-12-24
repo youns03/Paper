@@ -22,9 +22,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Visibility
-import androidx.compose.material.icons.outlined.VisibilityOffimport androidx.compose.material3.FilterChip
+import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButtonimport androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.Button
@@ -40,11 +42,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformationimport androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
 import com.example.core.i18n.AppStrings
 import com.example.core.prefs.UserPrefs
 import com.example.data.ai.GeminiConnectionResult
-import com.example.data.ai.GeminiDocumentAiRepositoryimport com.example.domain.model.AppLanguage
+import com.example.data.ai.GeminiDocumentAiRepository
+import com.example.domain.model.AppLanguage
 import com.example.domain.model.ReconstructionMode
 import com.example.domain.model.TemplateCatalog
 import com.example.domain.model.TemplateId

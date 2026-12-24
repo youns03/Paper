@@ -257,6 +257,8 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
+            // Wait for DataStore's first emission to avoid a false missing-key state.
+            currentGeminiApiKey = prefsRepo.prefsFlow.first().geminiApiKey
             if (currentGeminiApiKey.isBlank()) {
                 _bannerMessage.value = "أضف مفتاح Gemini واختبره من الإعدادات قبل بدء OCR."
                 navigateTo(AppScreen.Settings)
