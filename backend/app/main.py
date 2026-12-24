@@ -23,7 +23,7 @@ from PIL import Image, ImageFile, ImageOps
 
 MAX_UPLOAD_BYTES = int(os.getenv("PAPER_MAX_UPLOAD_BYTES", 250 * 1024 * 1024))
 MAX_ENHANCED_UPLOAD_BYTES = int(
-    os.getenv("PAPER_MAX_ENHANCED_UPLOAD_BYTES", 100 * 1024 * 1024)
+    os.getenv("PAPER_MAX_ENHANCED_UPLOAD_BYTES", 250 * 1024 * 1024)
 )
 MAX_PAGES = int(os.getenv("PAPER_MAX_PAGES", "500"))
 OCR_LANGUAGES = os.getenv("PAPER_OCR_LANGUAGES", "ara+fra+eng")
