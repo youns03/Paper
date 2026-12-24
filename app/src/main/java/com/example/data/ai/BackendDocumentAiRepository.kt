@@ -84,6 +84,7 @@ class BackendDocumentAiRepository(
     suspend fun analyzeDocument(
         sourceFile: File,
         selectedLanguages: List<String>,
+        enhancedPageFiles: Map<Int, File> = emptyMap(),
         onProgress: (BackendOcrProgress) -> Unit = {}
     ): Map<Int, List<DocumentBlock>> {
         val baseUrl = baseUrlProvider()
@@ -114,7 +115,24 @@ class BackendDocumentAiRepository(
             sourceFile.asRequestBody(mediaType.toMediaTypeOrNull())
         )
 
-        val uploaded = callApi("رفع الملف إلى الخادم") { api.uploadDocument(part) }
+        val enhancedParts = enhancedPageFiles.toSortedMap().mapNotNull { (pageIndex, imageFile) ->
+            if (pageIndex < 0 || !imageFile.isFile || imageFile.length() == 0L) {
+                null
+            } else {
+                val extension = imageFile.extension.lowercase().takeIf {
+                    it in setOf("png", "jpg", "jpeg")
+                } ?: "png"
+                val mediaType = if (extension == "png") "image/png" else "image/jpeg"
+                MultipartBody.Part.createFormData(
+                    "enhanced_pages",
+                    "page_$pageIndex.$extension",
+                    imageFile.asRequestBody(mediaType.toMediaTypeOrNull())
+                )
+            }
+        }
+        val uploaded = callApi("رفع الملف وصور الصفحات المحسّنة إلى الخادم") {
+            api.uploadDocument(part, enhancedParts)
+        }
         if (uploaded.id.isBlank()) {
             throw BackendApiException(null, "رفض الخادم الملف: لم يُرجع معرّف مستند صالحاً.")
         }
