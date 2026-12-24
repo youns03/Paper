@@ -5,6 +5,7 @@ import com.example.data.remote.BackendApiException
 import com.example.data.remote.BackendMappers
 import com.example.data.remote.PaperApiFactory
 import com.example.data.remote.PaperApiService
+import com.example.data.pdf.PdfProcessor
 import com.example.data.remote.parseBackendErrorBody
 import com.example.domain.model.DocumentBlock
 import com.example.domain.model.PageType
@@ -107,6 +108,13 @@ class BackendDocumentAiRepository(
             )
         }
 
+        if (sourceFile.length() > PdfProcessor.MAX_SOURCE_FILE_BYTES) {
+            throw BackendApiException(
+                httpCode = 413,
+                message = "حجم ملف PDF يتجاوز الحد المدعوم وهو 250 MiB."
+            )
+        }
+
         val mediaType = sourceFile.name.substringAfterLast('.', "").lowercase()
             .let { mimeForExtension(it) }
         val part = MultipartBody.Part.createFormData(
@@ -114,6 +122,16 @@ class BackendDocumentAiRepository(
             sourceFile.name,
             sourceFile.asRequestBody(mediaType.toMediaTypeOrNull())
         )
+
+        val enhancedTotalBytes = enhancedPageFiles.values
+            .filter { it.isFile }
+            .sumOf { it.length() }
+        if (enhancedTotalBytes > PdfProcessor.MAX_ENHANCED_UPLOAD_BYTES) {
+            throw BackendApiException(
+                httpCode = 413,
+                message = "إجمالي صور الصفحات المحسّنة يتجاوز الحد المدعوم وهو 250 MiB."
+            )
+        }
 
         val enhancedParts = enhancedPageFiles.toSortedMap().mapNotNull { (pageIndex, imageFile) ->
             if (pageIndex < 0 || !imageFile.isFile || imageFile.length() == 0L) {
