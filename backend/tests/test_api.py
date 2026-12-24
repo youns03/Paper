@@ -1,3 +1,4 @@
+from io import BytesIO
 from pathlib import Path
 import shutil
 import time
@@ -8,6 +9,7 @@ from reportlab.pdfgen import canvas
 from PIL import Image, ImageDraw, ImageFont
 from fastapi.testclient import TestClient
 
+import app.main as backend_main
 from app.main import analyze_document, create_app, detect_direction, detect_language, ocr_image
 
 
@@ -78,6 +80,78 @@ def test_upload_analyze_and_fetch_real_pdf_text(tmp_path: Path) -> None:
         assert any(block["text"] == expected for block in blocks)
         assert all(block["source"] == "digital_pdf_text" for block in blocks)
         assert not any("placeholder" in block["text"].lower() for block in blocks)
+
+
+def test_enhanced_android_page_image_is_used_for_scanned_pdf_ocr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "short-scan.pdf"
+    make_digital_pdf(source, "x")
+
+    enhanced_image = Image.new("RGB", (80, 60), (220, 30, 40))
+    enhanced_bytes = BytesIO()
+    enhanced_image.save(enhanced_bytes, format="PNG")
+    enhanced_image.close()
+    enhanced_bytes.seek(0)
+
+    observed: dict[str, tuple[int, int, int]] = {}
+
+    def fake_ocr(image: Image.Image, page_index: int, requested: list[str]) -> list[dict]:
+        observed["pixel"] = image.convert("RGB").getpixel((0, 0))
+        observed["page_index"] = (page_index, len(requested), 1)
+        return [{
+            "id": "enhanced-image-ocr",
+            "page_index": page_index,
+            "type": "paragraph",
+            "text": "ENHANCED_ANDROID_IMAGE_WAS_USED",
+            "original_text": "ENHANCED_ANDROID_IMAGE_WAS_USED",
+            "language": "en",
+            "direction": "ltr",
+            "confidence": 0.99,
+            "reading_order": 0,
+            "bbox": [0.05, 0.05, 0.8, 0.3],
+            "source": "tesseract_ocr",
+        }]
+
+    monkeypatch.setattr(backend_main, "ocr_image", fake_ocr)
+    app = create_app(tmp_path / "server-data")
+
+    with TestClient(app) as client:
+        with source.open("rb") as pdf_file:
+            uploaded = client.post(
+                "/v1/documents",
+                files=[
+                    ("file", ("short-scan.pdf", pdf_file, "application/pdf")),
+                    ("enhanced_pages", ("page_0.png", enhanced_bytes.getvalue(), "image/png")),
+                ],
+            )
+        assert uploaded.status_code == 201, uploaded.text
+        document_id = uploaded.json()["id"]
+
+        enhanced_files = app.state.store.get_enhanced_page_images(document_id)
+        assert 0 in enhanced_files
+        enhanced_path = Path(enhanced_files[0])
+        assert enhanced_path.is_file()
+
+        job = client.post(f"/v1/documents/{document_id}/analysis-jobs?languages=eng")
+        assert job.status_code == 202, job.text
+        completed = wait_for_job(client, job.json()["id"])
+        assert completed["status"] == "completed", completed
+
+        structure = client.get(f"/v1/documents/{document_id}/structure").json()
+        blocks = structure["pages"][0]["blocks"]
+        assert any(
+            block["text"] == "ENHANCED_ANDROID_IMAGE_WAS_USED"
+            for block in blocks
+        )
+        assert observed["pixel"] == (220, 30, 40)
+        assert observed["page_index"] == (0, 1, 1)
+
+        deleted = client.delete(f"/v1/documents/{document_id}")
+        assert deleted.status_code == 204, deleted.text
+        assert not enhanced_path.exists()
+        assert not app.state.store.enhanced_page_dir(document_id).exists()
 
 
 def test_extracts_editable_table_from_digital_pdf(tmp_path: Path) -> None:
