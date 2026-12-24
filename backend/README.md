@@ -48,12 +48,12 @@ The host must provide the token securely. The image does not contain a productio
 - GET /health — public liveness probe.
 - GET /ready — public database readiness probe.
 - GET /v1/session — protected probe; returns authenticated=true only when the Bearer token is valid.
-- POST /v1/documents — upload PDF/PNG/JPEG/TIFF. Validates magic bytes and file contents; default size limit 50 MiB (PAPER_MAX_UPLOAD_BYTES) and page limit 500 (PAPER_MAX_PAGES).
+- POST /v1/documents — upload PDF/PNG/JPEG/TIFF. Validates magic bytes and file contents; default size limit 250 MiB (PAPER_MAX_UPLOAD_BYTES) and page limit 500 (PAPER_MAX_PAGES).
 - POST /v1/documents/{id}/analysis-jobs?languages=ara,fra,eng — stores a queued job in SQLite and returns 202.
 - GET /v1/jobs/{id} — returns status, progress, stage, error, timestamps, and final structure when available.
 - POST /v1/jobs/{id}/cancel — cooperative cancellation checked between pages.
 - POST /v1/jobs/{id}/retry — queues a failed/partially failed job again. Completed page checkpoints are reused.
-- GET /v1/documents/{id}/structure — retrieves the versioned structure.
+- GET /v1/documents/{id}/structure — retrieves the full versioned structure for compatibility (may be a large response).\n- GET /v1/documents/{id}/structure/manifest — returns document metadata without page payloads.\n- GET /v1/documents/{id}/pages/{page_index} — returns one persisted page; use this for long PDFs.
 - DELETE /v1/documents/{id} — deletes the document record, jobs, page checkpoints, and stored file.
 
 Legacy non-versioned routes remain for compatibility. Interactive API docs are available at /docs; keep these docs private in production if endpoint discovery is not intended.
@@ -62,7 +62,7 @@ All document/job endpoints (including versioned and legacy aliases) are protecte
 
 ## Processing and persistence
 
-Job metadata, selected languages, and per-page results are stored in SQLite. A single in-process worker polls and atomically claims queued jobs. At startup, jobs left in running are returned to queued; completed page checkpoints are skipped, and only unfinished/failed pages are retried.
+Job metadata, selected languages, and per-page results are stored in SQLite. PDF analysis renders and processes one page at a time, persists each page checkpoint, and loads only that page's checkpoint when resuming. For documents above 20 pages, the job result stores a small manifest rather than an in-memory array of every page; the Android client fetches pages one at a time and converts each immediately. This avoids a second full wire-format copy of a 100–200 page document. The legacy full-structure endpoint remains available but intentionally materializes all pages in its response. A single in-process worker polls and atomically claims queued jobs. At startup, jobs left in running are returned to queued; completed page checkpoints are skipped, and only unfinished/failed pages are retried.
 
 This is durable across a process restart when the SQLite database and uploaded files are on persistent storage. It is not a distributed queue and is not safe for horizontal scaling as a multi-instance service: each process currently runs its own recovery/worker lifecycle and there is no lease heartbeat or shared distributed scheduler. Run one backend instance until this architecture is upgraded.
 
@@ -82,7 +82,7 @@ This is a baseline for native/digital PDF tables. It does not infer merged-cell 
 
 - Tesseract OCR returns line text, confidence, bounding boxes, and a basic RTL flag when Arabic characters are present.
 - Scanned-page table structure is not detected by the current OCR path. OCR text does not automatically become editable table rows/cells.
-- The current Arabic OCR benchmark uses eight generated images, not an independent real-document corpus. The recorded Tesseract Arabic results are CER 18.30%, WER 31.57%, and exact-normalized match in 37.5% of cases. Mixed-language samples are particularly error-prone. Do not present this as production accuracy.
+- The current Arabic OCR benchmark uses eight generated images, not an independent real-document corpus. The recorded Tesseract Arabic results are CER 18.30%, WER 31.57%, and exact-normalized match in 37.5% of cases. Mixed-language samples are particularly error-prone. The OCR input now receives grayscale/autocontrast normalization before Tesseract, but this is a preprocessing improvement, not proof of high accuracy. Do not present this as production accuracy. A synthetic Arabic OCR smoke test checks that Arabic script is returned with RTL metadata; it does not replace a real-world ground-truth benchmark.
 
 ## Authentication model
 
@@ -112,7 +112,7 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-Tests cover real digital PDF extraction, file validation, API versioning, token checks, queue processing, checkpoint persistence, cancellation, deletion, and bordered digital-PDF table extraction. The Tesseract smoke test depends on the system executable and is skipped when it is unavailable. Android unit tests cover DTO mapping and URL validation; full on-device end-to-end testing remains separate.
+Tests cover real digital PDF extraction, file validation, API versioning, token checks, queue processing, checkpoint persistence, cancellation, deletion, bordered digital-PDF table extraction, an Arabic-script OCR smoke test, and a generated 200-page PDF processed through page checkpoints and paged retrieval. The Tesseract smoke test depends on the system executable and is skipped when it is unavailable. Android unit tests cover DTO mapping and URL validation; full on-device end-to-end testing remains separate.
 
 ## Licenses
 
