@@ -122,6 +122,10 @@ object PaperApiFactory {
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
         .callTimeout(180, TimeUnit.SECONDS)
+        // Backend API calls must not silently follow redirects to another host
+        // or downgrade an HTTPS request to cleartext HTTP.
+        .followRedirects(false)
+        .followSslRedirects(false)
         .retryOnConnectionFailure(true)
         .build()
 }
