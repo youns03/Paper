@@ -41,6 +41,23 @@ def wait_for_job(client: TestClient, job_id: str, timeout_seconds: float = 15.0)
     raise AssertionError(f"Job {job_id} did not finish within {timeout_seconds}s")
 
 
+def test_new_analysis_jobs_default_to_arabic_ocr(tmp_path: Path) -> None:
+    source = tmp_path / "arabic-default.pdf"
+    make_digital_pdf(source, "Arabic-first OCR configuration.")
+    app = create_app(tmp_path / "server-data")
+    client = TestClient(app)
+    with source.open("rb") as pdf_file:
+        uploaded = client.post(
+            "/v1/documents",
+            files={"file": ("arabic-default.pdf", pdf_file, "application/pdf")},
+        )
+    assert uploaded.status_code == 201, uploaded.text
+    job_id = app.state.store.create_job(uploaded.json()["id"])
+    job = app.state.store.get_job(job_id)
+    assert job is not None
+    assert job["languages"] == "ara"
+
+
 def test_language_detection_avoids_guessing_ambiguous_latin_text() -> None:
     requested = ["ara", "fra", "eng"]
     assert detect_language("مرحبا بالعالم", requested) == "ar"
