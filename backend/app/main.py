@@ -591,7 +591,7 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
         pages: list[dict[str, Any]] = []
         if document["media_type"] == "application/pdf":
             with pdfplumber.open(path) as pdf:
-                if not pdf.is_extractable:
+                if not pdf.doc.is_extractable:
                     raise ValueError("Password-protected or non-extractable PDFs are not supported.")
                 render_pdf = pdfium.PdfDocument(str(path))
                 try:
@@ -844,7 +844,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 media_type, suffix = "application/pdf", ".pdf"
                 try:
                     with pdfplumber.open(temp_path) as pdf:
-                        if not pdf.is_extractable:
+                        if not pdf.doc.is_extractable:
                             raise HTTPException(
                                 status_code=422,
                                 detail="Password-protected or non-extractable PDFs are not supported.",
