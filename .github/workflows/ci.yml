@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "feature/**"]
+    branches: [main, "feature/**", "release/**"]
   pull_request:
     branches: [main]
 
@@ -63,8 +63,8 @@ jobs:
       # gitignored and absent on CI runners; generate a throwaway one.
       - name: Generate debug keystore
         run: |
-          keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey \
-            -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android \
+          keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey \\
+            -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android \\
             -dname "CN=Android Debug,O=Android,C=US"
       - name: Assemble debug APK
         run: |
@@ -74,15 +74,22 @@ jobs:
             echo "Gradle attempt $attempt failed; retrying in 20s..."
             sleep 20
           done
+      - name: Upload installable debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Paper-debug-APK
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
       - name: Create ephemeral release keystore (validation only)
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/paper-ci-validation.jks
           STORE_PASSWORD: ci-validation-store-password
           KEY_PASSWORD: ci-validation-store-password
         run: |
-          keytool -genkeypair -v -keystore "$KEYSTORE_PATH" -alias upload \
-            -keyalg RSA -keysize 2048 -validity 3650 \
-            -storepass "$STORE_PASSWORD" -keypass "$KEY_PASSWORD" \
+          keytool -genkeypair -v -keystore "$KEYSTORE_PATH" -alias upload \\
+            -keyalg RSA -keysize 2048 -validity 3650 \\
+            -storepass "$STORE_PASSWORD" -keypass "$KEY_PASSWORD" \\
             -dname "CN=Paper CI Validation,O=Paper,C=US"
       - name: Assemble release APK (validation only; never distribute)
         env:
