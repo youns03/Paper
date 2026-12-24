@@ -61,8 +61,8 @@ Cancellation is cooperative. If a Tesseract call is already in progress, that ca
 
 ### Digital PDFs
 
-- PyMuPDF extracts text lines and normalized bounding boxes.
-- Page.find_tables() extracts tables whose grid/borders are detectable in a digital PDF. The API returns type=table and table_data.rows, has_header_row, and is_rtl.
+- pdfplumber and pypdfium2 extracts text lines and normalized bounding boxes.
+- pdfplumber's `Page.find_tables()` extracts tables whose grid/borders are detectable in a digital PDF. The API returns type=table and table_data.rows, has_header_row, and is_rtl.
 - Text lines overlapping a detected table are excluded from the regular paragraph list to avoid duplicating table contents.
 
 This is a baseline for native/digital PDF tables. It does not infer merged-cell semantics, complex spanning headers, borderless tables, or reliable multi-column reading order.
@@ -105,7 +105,7 @@ Tests cover real digital PDF extraction, file validation, API versioning, token 
 ## Licenses
 
 - FastAPI, Starlette, Uvicorn, python-multipart, httpx, pytest — MIT/BSD (see package notices).
-- PyMuPDF — AGPL-3.0 or commercial dual license. Resolve this before distributing a closed-source product.
+- pdfplumber and pypdfium2 — AGPL-3.0 or commercial dual license. Resolve this before distributing a closed-source product.
 - Pillow — HPND / Pillow License.
 - pytesseract — BSD-3-Clause.
 - Tesseract and ara/fra/eng trained data — Apache-2.0.
