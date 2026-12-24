@@ -350,6 +350,7 @@ private fun WaraqStudioApp(vm: WaraqViewModel = viewModel()) {
                                             onThemeChange = vm::setTheme,
                                             onDefaultModeChange = vm::setDefaultMode,
                                             onBackendBaseUrlChange = { url -> vm.setBackendBaseUrl(url) },
+                                            onBackendApiTokenChange = { token -> vm.setBackendApiToken(token) },
                                             onTestBackendConnection = { vm.testBackendConnection() }
                                         )
 
