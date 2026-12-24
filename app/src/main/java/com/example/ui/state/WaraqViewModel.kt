@@ -3,7 +3,6 @@ package com.example.ui.state
 import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.asFlow
 import androidx.lifecycle.viewModelScope
 import androidx.work.BackoffPolicy
 import androidx.work.ExistingWorkPolicy
@@ -309,11 +308,18 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     fun retryPipelineFrom(stageId: StageId) {
         if (_isProcessing.value) return
         val doc = _activeDocument.value ?: return
-        executePipeline(doc, _lastIsBuiltInSample.value, stageId)
+        executePipeline(doc, _lastIsBuiltInSample.value, stageId, forceStartStage = true)
     }
 
-    private fun executePipeline(doc: ProjectDocument, isBuiltInSample: Boolean, startFrom: StageId) {
+    private fun executePipeline(
+        doc: ProjectDocument,
+        isBuiltInSample: Boolean,
+        startFrom: StageId,
+        forceStartStage: Boolean = false
+    ) {
         processingObserverJob?.cancel()
+        observedCompletedPages = -1
+        observedStage = null
         viewModelScope.launch {
             _isProcessing.value = true
             try {
@@ -325,7 +331,8 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
                         workDataOf(
                             DocumentProcessingWorker.KEY_PROJECT_ID to doc.id,
                             DocumentProcessingWorker.KEY_IS_BUILT_IN_SAMPLE to isBuiltInSample,
-                            DocumentProcessingWorker.KEY_START_STAGE to startFrom.name
+                            DocumentProcessingWorker.KEY_START_STAGE to startFrom.name,
+                            DocumentProcessingWorker.KEY_FORCE_START_STAGE to forceStartStage
                         )
                     )
                     .addTag(DocumentProcessingWorker.TAG)
@@ -353,8 +360,7 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         processingObserverJob = viewModelScope.launch {
             val uniqueName = DocumentProcessingWorker.uniqueWorkName(projectId)
             WorkManager.getInstance(getApplication())
-                .getWorkInfosForUniqueWorkLiveData(uniqueName)
-                .asFlow()
+                .getWorkInfosForUniqueWorkFlow(uniqueName)
                 .takeWhile { workInfos ->
                     val work = workInfos.firstOrNull() ?: return@takeWhile true
                     val active = work.state == WorkInfo.State.ENQUEUED ||
@@ -402,7 +408,7 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     !work.state.isFinished
                 }
-                .collect()
+                .collect { }
         }
     }
 

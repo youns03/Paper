@@ -35,6 +35,7 @@ class DocumentProcessingWorker(
         const val KEY_PROJECT_ID = "project_id"
         const val KEY_IS_BUILT_IN_SAMPLE = "is_built_in_sample"
         const val KEY_START_STAGE = "start_stage"
+        const val KEY_FORCE_START_STAGE = "force_start_stage"
         const val KEY_ERROR = "processing_error"
         const val KEY_PROGRESS_STAGE = "progress_stage"
         const val KEY_PROGRESS_COMPLETED_PAGES = "progress_completed_pages"
@@ -76,7 +77,8 @@ class DocumentProcessingWorker(
 
         val requestedStart = inputData.getString(KEY_START_STAGE)
             ?.let { name -> runCatching { StageId.valueOf(name) }.getOrNull() }
-        val startFrom = if (runAttemptCount == 0 && requestedStart != null) {
+        val forceStartStage = inputData.getBoolean(KEY_FORCE_START_STAGE, false)
+        val startFrom = if (runAttemptCount == 0 && forceStartStage && requestedStart != null) {
             requestedStart
         } else {
             nextIncompleteStage(document)
@@ -145,7 +147,7 @@ class DocumentProcessingWorker(
             state != StageStatus.COMPLETED && state != StageStatus.SKIPPED
         }
 
-    private suspend fun createForegroundInfo(projectId: String): ForegroundInfo {
+    private fun createForegroundInfo(projectId: String): ForegroundInfo {
         val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             manager.createNotificationChannel(
