@@ -1,21 +1,22 @@
 # Paper Document API
 
-This service is the document-processing backend for the Waraq Studio Android app. It performs real digital-text extraction from PDFs with PyMuPDF and real OCR on scanned pages/images with Tesseract (`ara`, `fra`, `eng`). Results are returned as a versioned JSON structure with normalized bounding boxes, confidence, reading order, detected language/direction, and per-block provenance (`source`).
-
-The Android app (`app/`) talks to this API through Retrofit/OkHttp/Moshi: it uploads the local file once, starts an analysis job, polls job progress, then fetches the structure and converts it into editable `DocumentPage`/`DocumentBlock` models. See "Android integration" below.
+FastAPI service behind the Waraq Studio Android app. It extracts digital PDF text and performs OCR on scanned pages/images with Tesseract (ara, fra, eng). Results use a versioned JSON structure with normalized bounding boxes, confidence, reading order, language/direction, source provenance, and optional editable table data.
 
 ## Run locally
 
-Install Tesseract and its Arabic, French, and English trained data on the host, then:
+Install Tesseract with Arabic, French, and English trained data, then:
 
 ```bash
 python -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
-PAPER_DATA_DIR=./data uvicorn app.main:app --host 127.0.0.1 --port 8000
+export PAPER_API_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+export PAPER_REQUIRE_AUTH=1
+export PAPER_DATA_DIR=./data
+uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-OCR language codes accepted by Tesseract include `ara`, `fra`, and `eng`; the default is all three. Python packages alone do not install the Tesseract system executable or its trained language data.
+Do not commit a real API token. In production, inject it from a secret manager, terminate TLS at a reverse proxy, and persist PAPER_DATA_DIR on a durable volume.
 
 ## Docker
 
@@ -23,68 +24,75 @@ From this directory:
 
 ```bash
 docker build -t paper-document-api .
-docker run --rm -p 8000:8000 -v "$PWD/data:/var/lib/paper" paper-document-api
+docker run --rm -p 8000:8000 \
+  -e PAPER_API_TOKEN="$PAPER_API_TOKEN" \
+  -e PAPER_REQUIRE_AUTH=1 \
+  -v "$PWD/data:/var/lib/paper" paper-document-api
 ```
+
+The host must provide the token securely. The image does not contain a production secret.
 
 ## API outline
 
-- `GET /health` — liveness probe; returns `{"status": "ok", "service": "paper-document-api"}`.
-- `POST /documents` — multipart file upload (`file` field); validates the real file signature/content (PDF/PNG/JPEG/TIFF), size limit defaults to 50 MiB (`PAPER_MAX_UPLOAD_BYTES`), page limit defaults to 500 (`PAPER_MAX_PAGES`). Returns `201` with the public document record.
-- `GET /ready` — checks the local persistence dependency.
-- `POST /v1/documents` — versioned form of upload; legacy routes remain available during migration.
-- `POST /v1/documents/{id}/analysis-jobs?languages=ara,fra,eng` — starts page-by-page analysis (`202`) and returns a job. Re-calling while a job is queued/running/completed returns the existing job instead of duplicating work.
-- `GET /v1/jobs/{id}` — polls status (`queued|running|completed|completed_with_errors|failed|cancelled`), progress `0..1`, current stage, error, and the final structure result when finished.
-- `POST /v1/jobs/{id}/cancel` — marks a queued/running job cancelled; the current process checks this flag between pages.
-- `POST /jobs/{id}/retry` — reruns a failed job (`202`); returns `409` for jobs that are not failed.
-- `GET /documents/{id}/structure` — gets the versioned JSON structure (`schema_version: "1.0"`); returns `409` until analysis has produced a structure.
-- `DELETE /documents/{id}` — deletes the document record, its jobs, and the stored file (`204`).
+- GET /health — public liveness probe.
+- GET /ready — public database readiness probe.
+- GET /v1/session — protected probe; returns authenticated=true only when the Bearer token is valid.
+- POST /v1/documents — upload PDF/PNG/JPEG/TIFF. Validates magic bytes and file contents; default size limit 50 MiB (PAPER_MAX_UPLOAD_BYTES) and page limit 500 (PAPER_MAX_PAGES).
+- POST /v1/documents/{id}/analysis-jobs?languages=ara,fra,eng — stores a queued job in SQLite and returns 202.
+- GET /v1/jobs/{id} — returns status, progress, stage, error, timestamps, and final structure when available.
+- POST /v1/jobs/{id}/cancel — cooperative cancellation checked between pages.
+- POST /v1/jobs/{id}/retry — queues a failed/partially failed job again. Completed page checkpoints are reused.
+- GET /v1/documents/{id}/structure — retrieves the versioned structure.
+- DELETE /v1/documents/{id} — deletes the document record, jobs, page checkpoints, and stored file.
 
-Interactive API docs are available at `/docs` while the service is running. New Android clients use `/v1`; unversioned routes are compatibility aliases.
+Legacy non-versioned routes remain for compatibility. Interactive API docs are available at /docs; keep these docs private in production if endpoint discovery is not intended.
 
-### Structure contract (v1.0)
+All document/job endpoints (including versioned and legacy aliases) are protected when PAPER_API_TOKEN is set or PAPER_REQUIRE_AUTH=1. The comparison uses constant-time hmac.compare_digest. Health/readiness/docs routes are intentionally public.
 
-```json
-{
-  "schema_version": "1.0",
-  "document_id": "...",
-  "source_filename": "sample.pdf",
-  "page_count": 1,
-  "pages": [
-    {
-      "id": "...",
-      "page_index": 0,
-      "width": 595,
-      "height": 842,
-      "source": "digital_pdf_text | tesseract_ocr | unprocessed",
-      "blocks": [
-        {
-          "id": "...",
-          "page_index": 0,
-          "type": "heading | paragraph",
-          "text": "...",
-          "original_text": "...",
-          "language": "ar | fr | en | und",
-          "direction": "rtl | ltr",
-          "confidence": 1.0,
-          "reading_order": 0,
-          "bbox": [0.0, 0.0, 1.0, 1.0],
-          "source": "digital_pdf_text | tesseract_ocr"
-        }
-      ],
-      "error": null
-    }
-  ]
-}
-```
+## Processing and persistence
 
-`bbox` values are normalized to the page (`0..1`). Digital PDF text uses confidence `1.0` with source `digital_pdf_text`; scanned content uses Tesseract word confidences averaged per line with source `tesseract_ocr`. Per-page failures are reported in `page.error` and the job ends as `completed_with_errors` unless every page failed.
+Job metadata, selected languages, and per-page results are stored in SQLite. A single in-process worker polls and atomically claims queued jobs. At startup, jobs left in running are returned to queued; completed page checkpoints are skipped, and only unfinished/failed pages are retried.
 
-## Android integration
+This is durable across a process restart when the SQLite database and uploaded files are on persistent storage. It is not a distributed queue and is not safe for horizontal scaling as a multi-instance service: each process currently runs its own recovery/worker lifecycle and there is no lease heartbeat or shared distributed scheduler. Run one backend instance until this architecture is upgraded.
 
-- The app stores a validated `backendBaseUrl` in DataStore (Settings screen). HTTPS is required for public hosts; plain HTTP is accepted only for local development hosts (emulator `10.0.2.2`, `127.0.0.1`, `localhost`, private LAN addresses). Default: `http://10.0.2.2:8000/` (emulator alias for the host running this service).
-- `BackendDocumentAiRepository` uploads the file once (`POST /documents`), starts analysis, polls `GET /jobs/{id}` with progress callbacks into the pipeline UI, then fetches `GET /documents/{id}/structure` and maps blocks to `DocumentBlock` (preserving text, original text, language, direction, confidence, reading order, bbox, and source).
-- If the server is unreachable or returns an error, the OCR pipeline stage fails explicitly with an Arabic, user-readable message. No placeholder/fake OCR text is ever produced.
-- Rewrite/AI writing is not exposed by this backend yet; the app reports that honestly instead of inventing suggestions.
+Cancellation is cooperative. If a Tesseract call is already in progress, that call can finish before the worker notices cancellation.
+
+## Extraction capabilities and limits
+
+### Digital PDFs
+
+- PyMuPDF extracts text lines and normalized bounding boxes.
+- Page.find_tables() extracts tables whose grid/borders are detectable in a digital PDF. The API returns type=table and table_data.rows, has_header_row, and is_rtl.
+- Text lines overlapping a detected table are excluded from the regular paragraph list to avoid duplicating table contents.
+
+This is a baseline for native/digital PDF tables. It does not infer merged-cell semantics, complex spanning headers, borderless tables, or reliable multi-column reading order.
+
+### Scanned PDFs and images
+
+- Tesseract OCR returns line text, confidence, bounding boxes, and a basic RTL flag when Arabic characters are present.
+- Scanned-page table structure is not detected by the current OCR path. OCR text does not automatically become editable table rows/cells.
+- The current Arabic OCR benchmark uses eight generated images, not an independent real-document corpus. The recorded Tesseract Arabic results are CER 18.30%, WER 31.57%, and exact-normalized match in 37.5% of cases. Mixed-language samples are particularly error-prone. Do not present this as production accuracy.
+
+## Authentication model
+
+The current mechanism is a shared service Bearer token:
+
+- Set PAPER_API_TOKEN to the same secret held by the app operator.
+- Set PAPER_REQUIRE_AUTH=1 in deployment so a missing token fails closed.
+- Android stores the configured token encrypted with a non-exportable Android Keystore key and sends it as Authorization: Bearer.
+- /v1/session verifies the configured token from Android Settings.
+
+This does not provide separate users, tenant isolation, per-document ownership, token issuance/revocation, or quotas. Anyone who has the shared token can access every document in this backend. Do not use it as a public multi-user service without adding an identity and authorization layer.
+
+## Deployment controls still required
+
+Before exposing the service publicly, add/configure:
+- HTTPS/TLS termination and secure proxy headers.
+- Rate limiting and request concurrency limits.
+- Per-page timeouts and stronger PDF parser sandboxing.
+- Disk usage monitoring, retention/deletion policies, and encrypted backups.
+- Operational logs, metrics, alerts, and tested restore procedures.
+- A multi-instance-safe queue/lease model if horizontal scaling is needed.
 
 ## Tests
 
@@ -92,19 +100,12 @@ Interactive API docs are available at `/docs` while the service is running. New 
 pytest -q
 ```
 
-The tests cover digital PDF text extraction, real-content validation, the structure readiness contract, versioned upload, cancellation state, document deletion (record + stored file), and an English image OCR smoke test (skipped when the Tesseract executable is unavailable). Representative Arabic/French OCR accuracy fixtures and Android-to-API integration tests are still pending.
+Tests cover real digital PDF extraction, file validation, API versioning, token checks, queue processing, checkpoint persistence, cancellation, deletion, and bordered digital-PDF table extraction. The Tesseract smoke test depends on the system executable and is skipped when it is unavailable. Android unit tests cover DTO mapping and URL validation; full on-device end-to-end testing remains separate.
 
 ## Licenses
 
-- FastAPI, Starlette, Uvicorn, python-multipart, httpx, pytest — MIT / BSD (see each package).
-- PyMuPDF — AGPL-3.0 / commercial dual license. Review before any closed-source redistribution.
-- Pillow — HPND (Pillow License, MIT-like).
-- pytesseract — BSD-3-Clause. Tesseract OCR engine and `ara`/`fra`/`eng` trained data — Apache-2.0.
-
-## Authentication and recovery
-
-Set `PAPER_API_TOKEN` to require `Authorization: Bearer <token>` on document and job routes. `/health`, `/ready`, and the API documentation remain public for probes. Set `PAPER_REQUIRE_AUTH=1` in production so a missing token is treated as a configuration error rather than silently running without authentication.
-
-Job metadata and page checkpoints are stored in SQLite. When the service starts, jobs left in `running` are moved back to `queued` and resumed in a background recovery task. A completed page is not OCR-processed again during retry or recovery. Cancellation remains cooperative, so an OCR call already running may finish before the worker observes the cancellation flag.
-
-The service still requires TLS termination, a retention policy, rate limiting at the deployment boundary, encrypted backups, monitoring, and a multi-process queue for high availability. SQLite plus the built-in recovery worker is suitable for a single backend instance, not for horizontal scaling. Keep the service private until these deployment controls and the PyMuPDF licensing decision are complete.
+- FastAPI, Starlette, Uvicorn, python-multipart, httpx, pytest — MIT/BSD (see package notices).
+- PyMuPDF — AGPL-3.0 or commercial dual license. Resolve this before distributing a closed-source product.
+- Pillow — HPND / Pillow License.
+- pytesseract — BSD-3-Clause.
+- Tesseract and ara/fra/eng trained data — Apache-2.0.
