@@ -1,6 +1,6 @@
 # Paper Document API
 
-FastAPI service behind the Waraq Studio Android app. It extracts digital PDF text and performs OCR on scanned pages/images with Tesseract (ara, fra, eng). Results use a versioned JSON structure with normalized bounding boxes, confidence, reading order, language/direction, source provenance, and optional editable table data.
+FastAPI service behind the Waraq Studio Android app. It extracts digital PDF text and performs OCR on scanned pages/images with Tesseract (Arabic by default; optional French and English). Results use a versioned JSON structure with normalized bounding boxes, confidence, reading order, language/direction, source provenance, and optional editable table data.
 
 ## Run locally
 
@@ -49,7 +49,7 @@ The host must provide the token securely. The image does not contain a productio
 - GET /ready — public database readiness probe.
 - GET /v1/session — protected probe; returns authenticated=true only when the Bearer token is valid.
 - POST /v1/documents — upload PDF/PNG/JPEG/TIFF, with optional repeated `enhanced_pages` image parts named `page_<index>.png` or `.jpg` from Android preprocessing. Validates magic bytes and file contents; default source-file size limit 250 MiB (PAPER_MAX_UPLOAD_BYTES), enhanced-page-image total limit 250 MiB (PAPER_MAX_ENHANCED_UPLOAD_BYTES), and page limit 500 (PAPER_MAX_PAGES).
-- POST /v1/documents/{id}/analysis-jobs?languages=ara,fra,eng — stores a queued job in SQLite and returns 202.
+- POST /v1/documents/{id}/analysis-jobs?languages=ara (or ara,fra,eng for mixed-language pages) — stores a queued job in SQLite and returns 202.
 - GET /v1/jobs/{id} — returns status, progress, stage, error, timestamps, and final structure when available.
 - POST /v1/jobs/{id}/cancel — cooperative cancellation checked between pages.
 - POST /v1/jobs/{id}/retry — queues a failed/partially failed job again. Completed page checkpoints are reused.
