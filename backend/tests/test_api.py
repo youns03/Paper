@@ -11,6 +11,13 @@ from fastapi.testclient import TestClient
 from app.main import analyze_document, create_app, detect_language, ocr_image
 
 
+@pytest.fixture(autouse=True)
+def disable_auth_for_unconfigured_test_clients(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests explicit while production defaults to fail-closed auth."""
+    monkeypatch.delenv("PAPER_API_TOKEN", raising=False)
+    monkeypatch.setenv("PAPER_REQUIRE_AUTH", "0")
+
+
 def make_digital_pdf(path: Path, text: str) -> None:
     page_width, page_height = A4
     pdf = canvas.Canvas(str(path), pagesize=A4)
