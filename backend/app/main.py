@@ -18,7 +18,7 @@ from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
 from PIL import Image, ImageFile, ImageOps
 
-MAX_UPLOAD_BYTES = int(os.getenv("PAPER_MAX_UPLOAD_BYTES", 50 * 1024 * 1024))
+MAX_UPLOAD_BYTES = int(os.getenv("PAPER_MAX_UPLOAD_BYTES", 250 * 1024 * 1024))
 MAX_PAGES = int(os.getenv("PAPER_MAX_PAGES", "500"))
 OCR_LANGUAGES = os.getenv("PAPER_OCR_LANGUAGES", "ara+fra+eng")
 SUPPORTED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
