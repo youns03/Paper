@@ -57,7 +57,7 @@ class BackendDocumentAiRepository(
     private val apiServiceProvider: (String) -> PaperApiService = { url -> PaperApiFactory.create(url) },
     private val apiTokenProvider: () -> String? = { null },
     private val pollIntervalMs: Long = 2_000L,
-    private val maxPolls: Int = 600,
+    private val maxPolls: Int = 1_800,
     private val authenticatedApiServiceProvider: (String, String) -> PaperApiService =
         { url, token -> PaperApiFactory.create(url, token) }
 ) : DocumentAiRepository {
