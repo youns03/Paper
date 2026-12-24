@@ -21,9 +21,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Security
-import androidx.compose.material3.FilterChip
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOffimport androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.IconButtonimport androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.Button
@@ -39,11 +40,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.input.VisualTransformationimport androidx.compose.ui.unit.dp
 import com.example.core.i18n.AppStrings
 import com.example.core.prefs.UserPrefs
-import com.example.core.prefs.normalizeBackendBaseUrl
-import com.example.domain.model.AppLanguage
+import com.example.data.ai.GeminiConnectionResult
+import com.example.data.ai.GeminiDocumentAiRepositoryimport com.example.domain.model.AppLanguage
 import com.example.domain.model.ReconstructionMode
 import com.example.domain.model.TemplateCatalog
 import com.example.domain.model.TemplateId
@@ -153,9 +154,10 @@ fun SettingsScreen(
     onLanguageChange: (AppLanguage) -> Unit,
     onThemeChange: (ThemePreference) -> Unit,
     onDefaultModeChange: (ReconstructionMode) -> Unit,
-    onBackendBaseUrlChange: suspend (String) -> Boolean = { false },
-    onBackendApiTokenChange: suspend (String) -> Boolean = { false },
-    onTestBackendConnection: suspend () -> Boolean = { false },
+    onGeminiApiKeyChange: suspend (String) -> Boolean = { false },
+    onTestGeminiConnection: suspend (String) -> GeminiConnectionResult = {
+        GeminiConnectionResult(false, "تعذّر اختبار اتصال Gemini.")
+    },
     modifier: Modifier = Modifier
 ) {
     val auditRows = listOf(
@@ -166,8 +168,7 @@ fun SettingsScreen(
         TechAuditRow("Room & DataStore", "Local projects, versions & prefs", "Apache-2.0", "مجاني"),
         TechAuditRow("Moshi", "Structured document JSON model", "Apache-2.0", "مجاني"),
         TechAuditRow("IBM Plex / Cairo / Amiri Fonts", "Bundled Arabic & Latin typography", "SIL OFL 1.1", "مجاني"),
-        TechAuditRow("Retrofit + OkHttp", "Android client for Paper backend", "Apache-2.0", "مجاني"),
-        TechAuditRow("FastAPI document backend", "PDF text extraction + Tesseract OCR (ara/fra/eng)", "MIT (FastAPI); Tesseract Apache-2.0", "Self-hosted")
+        TechAuditRow("OkHttp + Gemini Developer API", "Direct multimodal Arabic OCR and AI writing", "Apache-2.0 (client); Google API terms", "حصة مجانية حسب الحساب")
     )
 
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -185,12 +186,10 @@ fun SettingsScreen(
             }
 
             item {
-                BackendSettingsCard(
-                    currentBaseUrl = prefs.backendBaseUrl,
-                    currentApiToken = prefs.backendApiToken,
-                    onSave = onBackendBaseUrlChange,
-                    onSaveToken = onBackendApiTokenChange,
-                    onTest = onTestBackendConnection
+                GeminiApiSettingsCard(
+                    currentApiKey = prefs.geminiApiKey,
+                    onSave = onGeminiApiKeyChange,
+                    onTest = onTestGeminiConnection
                 )
             }
 
@@ -296,26 +295,20 @@ fun SettingsScreen(
 }
 
 /**
- * Backend base-URL editor with live validation and a real `/health` probe.
- * HTTPS is required for public hosts; plain HTTP is accepted only for
- * local development hosts (emulator / localhost / private LAN).
+ * Direct Gemini API settings. Test the entered key with a real request, then
+ * store it encrypted locally using Android Keystore.
  */
 @Composable
-private fun BackendSettingsCard(
-    currentBaseUrl: String,
-    currentApiToken: String,
+private fun GeminiApiSettingsCard(
+    currentApiKey: String,
     onSave: suspend (String) -> Boolean,
-    onSaveToken: suspend (String) -> Boolean,
-    onTest: suspend () -> Boolean
+    onTest: suspend (String) -> GeminiConnectionResult
 ) {
     val scope = rememberCoroutineScope()
-    var text by remember(currentBaseUrl) { mutableStateOf(currentBaseUrl) }
-    var tokenText by remember(currentApiToken) { mutableStateOf(currentApiToken) }
-    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var keyText by remember(currentApiKey) { mutableStateOf(currentApiKey) }
+    var showKey by remember { mutableStateOf(false) }
     var isTesting by remember { mutableStateOf(false) }
-    val normalized = normalizeBackendBaseUrl(text)
-    val isValid = normalized != null
-    val isDirty = normalized != null && normalized != normalizeBackendBaseUrl(currentBaseUrl)
+    var result by remember { mutableStateOf<GeminiConnectionResult?>(null) }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -324,112 +317,82 @@ private fun BackendSettingsCard(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Gemini API — معالجة مباشرة", style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.primary)
             Text(
-                text = "خادم معالجة المستندات (Backend)",
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.primary
+                "أدخل مفتاحًا من Google AI Studio. يتصل التطبيق مباشرةً بـ Gemini عبر HTTPS؛ لا تحتاج إلى عنوان خادم Paper أو تشغيل FastAPI أو رمز Backend منفصل. تُرسل صور الصفحات والنصوص التي تختار معالجتها إلى Google.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Text(
-                text = "خدمة OCR تعمل على خادم منفصل وليست مضمّنة داخل التطبيق. يجب تشغيل Backend أولاً ثم إدخال عنوانه ورمز PAPER_API_TOKEN هنا. " +
-                    "للمحاكي فقط: http://10.0.2.2:8000 — على الهاتف الحقيقي استخدم IP الحاسوب داخل شبكة Wi‑Fi (نسخة Debug فقط) أو رابط HTTPS منشور.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Text("إنشاء المفتاح: aistudio.google.com/app/apikey",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
             OutlinedTextField(
-                value = text,
-                onValueChange = { text = it; statusMessage = null },
+                value = keyText,
+                onValueChange = { keyText = it; result = null },
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("Backend base URL") },
+                label = { Text("Gemini API key") },
                 singleLine = true,
-                isError = text.isNotBlank() && !isValid,
-                supportingText = {
-                    Text(
-                        when {
-                            text.isBlank() -> "أدخل عنوان الخادم"
-                            !isValid -> "عنوان غير صالح: استخدم https للعناوين العامة، أو عنواناً محلياً للتطوير"
-                            else -> normalized ?: ""
-                        }
-                    )
+                visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { showKey = !showKey }) {
+                        Icon(
+                            imageVector = if (showKey) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = if (showKey) "إخفاء المفتاح" else "إظهار المفتاح"
+                        )
+                    }
                 }
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = {
                         scope.launch {
-                            val saved = onSave(text)
-                            statusMessage = if (saved) {
-                                "تم حفظ عنوان الخادم بنجاح."
-                            } else {
-                                "تعذّر حفظ العنوان: تحقق من الصيغة (https أو عنوان محلي)."
-                            }
+                            val saved = onSave(keyText.trim())
+                            result = GeminiConnectionResult(
+                                saved,
+                                if (saved) "تم حفظ مفتاح Gemini مشفرًا على هذا الجهاز." else "تعذّر حفظ المفتاح."
+                            )
                         }
                     },
-                    enabled = isValid && isDirty
-                ) {
-                    Text("حفظ الخادم")
-                }
+                    enabled = keyText.isNotBlank() && keyText.trim() != currentApiKey
+                ) { Text("حفظ المفتاح") }
                 OutlinedButton(
                     onClick = {
                         isTesting = true
+                        result = null
                         scope.launch {
-                            val ok = runCatching { onTest() }.getOrDefault(false)
+                            result = runCatching { onTest(keyText.trim()) }
+                                .getOrElse { GeminiConnectionResult(false, it.message ?: "فشل اختبار Gemini.") }
                             isTesting = false
-                            statusMessage = if (ok) {
-                                "الاتصال بالخادم ناجح (GET /health والتحقق من المصادقة)."
-                            } else {
-                                "تعذّر الاتصال أو فشل التحقق من رمز الوصول. تحقق من العنوان والرمز وإعدادات الخادم."
-                            }
                         }
                     },
-                    enabled = !isTesting
-                ) {
-                    Text(if (isTesting) "جارٍ الاختبار…" else "اختبار الاتصال")
+                    enabled = keyText.isNotBlank() && !isTesting
+                ) { Text(if (isTesting) "جارٍ الاختبار…" else "اختبار المفتاح") }
+                if (currentApiKey.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = {
+                            keyText = ""
+                            scope.launch {
+                                val saved = onSave("")
+                                result = GeminiConnectionResult(
+                                    saved,
+                                    if (saved) "تم حذف المفتاح المحفوظ من هذا الجهاز." else "تعذّر حذف المفتاح."
+                                )
+                            }
+                        }
+                    ) { Text("حذف") }
                 }
             }
             Text(
-                text = "رمز الوصول Bearer — يُحفظ مشفرًا بمفتاح Android Keystore ولا يُضمّن داخل APK.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                "النموذج الافتراضي: ${GeminiDocumentAiRepository.DEFAULT_MODEL}. تُعالج الصفحات على دفعات صغيرة وتُحفظ كل صفحة مكتملة محليًا. الحصة المجانية وحدود الطلبات يحددها حساب Google وقد تختلف أو تنفد.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            OutlinedTextField(
-                value = tokenText,
-                onValueChange = { tokenText = it; statusMessage = null },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("Backend Bearer token") },
-                singleLine = true,
-                visualTransformation = PasswordVisualTransformation()
+            Text(
+                "المفتاح مشفر في التخزين المحلي بمفتاح Android Keystore، لكنه يظل سرًا على جهازك وليس مناسبًا لمشاركته مع الآخرين. لا ترسله لأي شخص.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = {
-                        scope.launch {
-                            val saved = onSaveToken(tokenText)
-                            statusMessage = if (saved) {
-                                if (tokenText.isBlank()) "تم حذف رمز الوصول المحفوظ."
-                                else "تم حفظ رمز الوصول مشفرًا على هذا الجهاز."
-                            } else {
-                                "تعذّر حفظ رمز الوصول."
-                            }
-                        }
-                    },
-                    enabled = tokenText != currentApiToken
-                ) {
-                    Text("حفظ رمز الوصول")
-                }
-                if (currentApiToken.isNotBlank()) {
-                    OutlinedButton(
-                        onClick = { tokenText = ""; statusMessage = null },
-                        enabled = tokenText.isNotBlank()
-                    ) {
-                        Text("مسح الرمز")
-                    }
-                }
-            }
-            if (statusMessage != null) {
+            result?.let { status ->
                 Text(
-                    text = statusMessage ?: "",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary
+                    status.message, style = MaterialTheme.typography.bodySmall,
+                    color = if (status.success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
                 )
             }
         }

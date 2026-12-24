@@ -5,9 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import com.example.data.ai.DocumentAiRepository
-import com.example.data.ai.BackendDocumentAiRepository
-import com.example.data.ai.BackendOcrProgress
-import com.example.data.remote.BackendApiException
+import com.example.data.ai.GeminiDocumentAiRepository
 import com.example.data.export.DocumentExporter
 import com.example.data.local.ProjectDao
 import com.example.data.local.ProjectEntity
@@ -308,60 +306,39 @@ class ProjectRepository(
             updateStage(StageId.ENHANCE_IMAGES, StageStatus.COMPLETED, 1f, "تم حفظ النسخ المحسّنة مع الإبقاء على الأصل", System.currentTimeMillis() - t0)
         }
 
-        // Stage 4: OCR & Layout Extraction (via DocumentAiRepository interface)
+        // Stage 4: OCR & layout extraction through the user's Gemini API key.
         if (startIndex <= 3) {
             val t0 = System.currentTimeMillis()
-            val backendRepo = aiRepository as? BackendDocumentAiRepository
-            if (backendRepo == null && !aiRepository.isLiveAiConnected) {
-                doc = doc.copy(
-                    pages = doc.pages.map { it.copy(blocks = emptyList(), averageConfidence = 0f) },
-                    isPlaceholderAiUsed = false
-                )
+            val geminiRepo = aiRepository as? GeminiDocumentAiRepository
+            if (geminiRepo == null || !geminiRepo.isLiveAiConnected) {
                 updateStage(
                     StageId.OCR_LAYOUT,
                     StageStatus.FAILED,
                     1f,
-                    "تعذّر استخراج النص: لم يُهيّأ خادم Paper بعد. اضبط عنوان الخادم في الإعدادات.",
+                    "تعذّر بدء OCR: أضف مفتاح Gemini صالحًا من الإعدادات.",
                     System.currentTimeMillis() - t0,
-                    "Backend OCR provider is not configured."
+                    "Gemini API key is not configured."
                 )
-            } else if (backendRepo != null) {
-                updateStage(StageId.OCR_LAYOUT, StageStatus.RUNNING, 0.05f, "رفع المستند إلى خادم Paper للتحليل...")
+                saveDocument(doc, status = "ERROR")
+            } else {
+                updateStage(StageId.OCR_LAYOUT, StageStatus.RUNNING, 0.02f, "الاتصال بـ Gemini وتجهيز صفحات المستند...")
                 try {
-                    val enhancedPageFiles = doc.pages
-                        .asSequence()
-                        .filter { page ->
-                            page.pageType in setOf(
-                                PageType.SCANNED_IMAGE,
-                                PageType.MIXED,
-                                PageType.TABLE_HEAVY,
-                                PageType.DIAGRAM_CHART,
-                                PageType.MULTI_COLUMN
-                            )
+                    val analyzedPages = geminiRepo.analyzeDocument(
+                        pages = doc.pages,
+                        selectedLanguages = doc.metadata.detectedLanguages
+                    ) { completedPage, completedCount, totalPages ->
+                        val updatedPages = doc.pages.map { page ->
+                            if (page.pageIndex == completedPage.pageIndex) completedPage else page
                         }
-                        .mapNotNull { page ->
-                            page.enhancedImagePath
-                                ?.takeIf { it.isNotBlank() && File(it).isFile }
-                                ?.let { page.pageIndex to File(it) }
-                        }
-                        .toMap()
-                    val blocksByPage = backendRepo.analyzeDocument(
-                        sourceFile = File(doc.originalFilePath),
-                        selectedLanguages = doc.metadata.detectedLanguages,
-                        enhancedPageFiles = enhancedPageFiles
-                    ) { progress: BackendOcrProgress ->
+                        doc = doc.copy(pages = updatedPages, isPlaceholderAiUsed = false)
+                        // Durable checkpoint after each successful page.
+                        saveDocument(doc, status = "PROCESSING")
+                        val progress = completedCount.toFloat() / totalPages.coerceAtLeast(1)
                         updateStage(
                             StageId.OCR_LAYOUT,
                             StageStatus.RUNNING,
-                            (0.05f + 0.9f * progress.progress).coerceIn(0f, 1f),
-                            "تحليل الخادم: ${progress.stage} (${(progress.progress * 100).toInt()}%)"
-                        )
-                    }
-                    val analyzedPages = doc.pages.map { page ->
-                        val blocks = blocksByPage[page.pageIndex].orEmpty()
-                        page.copy(
-                            blocks = blocks,
-                            averageConfidence = if (blocks.isEmpty()) 0f else blocks.map { it.confidence }.average().toFloat()
+                            (0.05f + 0.9f * progress).coerceIn(0f, 0.99f),
+                            "اكتمل OCR للصفحة ${completedPage.pageIndex + 1} من $totalPages عبر Gemini."
                         )
                     }
                     doc = doc.copy(pages = analyzedPages, isPlaceholderAiUsed = false)
@@ -370,65 +347,24 @@ class ProjectRepository(
                         StageId.OCR_LAYOUT,
                         StageStatus.COMPLETED,
                         1f,
-                        "اكتمل استخراج $totalBlocks عنصراً عبر خادم Paper.",
+                        "اكتمل استخراج $totalBlocks عنصرًا من ${analyzedPages.size} صفحة عبر Gemini.",
                         System.currentTimeMillis() - t0
                     )
-                } catch (error: BackendApiException) {
-                    doc = doc.copy(
-                        pages = doc.pages.map { it.copy(blocks = emptyList(), averageConfidence = 0f) },
-                        isPlaceholderAiUsed = false
-                    )
-                    updateStage(
-                        StageId.OCR_LAYOUT,
-                        StageStatus.FAILED,
-                        1f,
-                        "فشل استخراج النص عبر خادم Paper.",
-                        System.currentTimeMillis() - t0,
-                        error.message
-                    )
+                    saveDocument(doc, status = "PROCESSING")
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    saveDocument(doc, status = "PROCESSING")
+                    throw error
                 } catch (error: Exception) {
-                    doc = doc.copy(
-                        pages = doc.pages.map { it.copy(blocks = emptyList(), averageConfidence = 0f) },
-                        isPlaceholderAiUsed = false
-                    )
                     updateStage(
                         StageId.OCR_LAYOUT,
                         StageStatus.FAILED,
                         1f,
-                        "فشل استخراج النص عبر خادم Paper.",
+                        "توقفت معالجة Gemini. الصفحات المكتملة محفوظة ويمكن استئناف الباقي.",
                         System.currentTimeMillis() - t0,
                         error.message ?: error.javaClass.simpleName
                     )
+                    saveDocument(doc, status = "ERROR")
                 }
-            } else {
-                updateStage(StageId.OCR_LAYOUT, StageStatus.RUNNING, 0.2f, "تشغيل مزود استخراج المستند...")
-                val analyzedPages = doc.pages.mapIndexed { idx, page ->
-                    val blocks = aiRepository.extractStructuredBlocks(
-                        pageIndex = page.pageIndex,
-                        pageType = page.pageType,
-                        selectedLanguages = doc.metadata.detectedLanguages,
-                        isBuiltInSample = isBuiltInSample,
-                        sourceFileName = doc.metadata.sourceFileName
-                    )
-                    updateStage(
-                        StageId.OCR_LAYOUT,
-                        StageStatus.RUNNING,
-                        (idx + 1f) / doc.pages.size.coerceAtLeast(1),
-                        "تحليل عناصر الصفحة ${idx + 1}"
-                    )
-                    page.copy(
-                        blocks = blocks,
-                        averageConfidence = if (blocks.isEmpty()) 0f else blocks.map { it.confidence }.average().toFloat()
-                    )
-                }
-                doc = doc.copy(pages = analyzedPages, isPlaceholderAiUsed = false)
-                updateStage(
-                    StageId.OCR_LAYOUT,
-                    StageStatus.COMPLETED,
-                    1f,
-                    "اكتمل استخراج المحتوى عبر المزود المتصل.",
-                    System.currentTimeMillis() - t0
-                )
             }
         }
 
