@@ -5,6 +5,7 @@ import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
 import retrofit2.http.Body
@@ -79,7 +80,11 @@ class BackendApiException(
  */
 object PaperApiFactory {
 
-    fun create(baseUrl: String, okHttpClient: OkHttpClient = defaultClient()): PaperApiService {
+    fun create(
+        baseUrl: String,
+        apiToken: String? = null,
+        okHttpClient: OkHttpClient = defaultClient()
+    ): PaperApiService {
         val normalized = normalizeBackendBaseUrl(baseUrl)
             ?: throw BackendApiException(
                 httpCode = null,
@@ -88,9 +93,21 @@ object PaperApiFactory {
         val moshi = Moshi.Builder()
             .addLast(KotlinJsonAdapterFactory())
             .build()
+        val authenticatedClient = if (apiToken.isNullOrBlank()) {
+            okHttpClient
+        } else {
+            okHttpClient.newBuilder()
+                .addInterceptor { chain ->
+                    val request: Request = chain.request().newBuilder()
+                        .header("Authorization", "Bearer $apiToken")
+                        .build()
+                    chain.proceed(request)
+                }
+                .build()
+        }
         val retrofit = Retrofit.Builder()
             .baseUrl(normalized)
-            .client(okHttpClient)
+            .client(authenticatedClient)
             .addConverterFactory(MoshiConverterFactory.create(moshi))
             .build()
         return retrofit.create(PaperApiService::class.java)

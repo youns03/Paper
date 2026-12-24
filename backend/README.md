@@ -101,6 +101,10 @@ The tests cover digital PDF text extraction, real-content validation, the struct
 - Pillow — HPND (Pillow License, MIT-like).
 - pytesseract — BSD-3-Clause. Tesseract OCR engine and `ara`/`fra`/`eng` trained data — Apache-2.0.
 
-## Operational limits
+## Authentication and recovery
 
-This service stores files in a local directory and job/document metadata in SQLite. FastAPI background tasks are process-local; they are not a durable distributed queue. Cancellation is cooperative and is checked between pages, so an in-flight OCR call can finish after a cancel request. Retry currently reruns the document and does not yet use page-level checkpoints. Do not expose it to the public internet as-is. Authentication, TLS termination, retention/deletion policy beyond the explicit `DELETE` endpoint, rate limiting, durable job recovery, and deployment monitoring are required before production use.
+Set `PAPER_API_TOKEN` to require `Authorization: Bearer <token>` on document and job routes. `/health`, `/ready`, and the API documentation remain public for probes. Set `PAPER_REQUIRE_AUTH=1` in production so a missing token is treated as a configuration error rather than silently running without authentication.
+
+Job metadata and page checkpoints are stored in SQLite. When the service starts, jobs left in `running` are moved back to `queued` and resumed in a background recovery task. A completed page is not OCR-processed again during retry or recovery. Cancellation remains cooperative, so an OCR call already running may finish before the worker observes the cancellation flag.
+
+The service still requires TLS termination, a retention policy, rate limiting at the deployment boundary, encrypted backups, monitoring, and a multi-process queue for high availability. SQLite plus the built-in recovery worker is suitable for a single backend instance, not for horizontal scaling. Keep the service private until these deployment controls and the PyMuPDF licensing decision are complete.

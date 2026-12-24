@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import hmac
 import json
 import os
 import sqlite3
@@ -11,7 +13,8 @@ from typing import Any, Iterator
 
 import fitz
 import pytesseract
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Response, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import JSONResponse
 from PIL import Image, ImageFile
 
 MAX_UPLOAD_BYTES = int(os.getenv("PAPER_MAX_UPLOAD_BYTES", 50 * 1024 * 1024))
@@ -60,8 +63,21 @@ class Store:
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY(document_id) REFERENCES documents(id)
                 );
+                CREATE TABLE IF NOT EXISTS job_pages (
+                    job_id TEXT NOT NULL,
+                    page_index INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    result_json TEXT,
+                    error TEXT,
+                    attempt INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(job_id, page_index),
+                    FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE
+                );
                 CREATE INDEX IF NOT EXISTS jobs_document_created
                     ON jobs(document_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS job_pages_status
+                    ON job_pages(job_id, status);
                 """
             )
 
@@ -107,7 +123,85 @@ class Store:
                 "VALUES (?, ?, 'queued', 0, 'queued', ?, ?)",
                 (job_id, document_id, now, now),
             )
+            page_count = db.execute(
+                "SELECT page_count FROM documents WHERE id = ?", (document_id,)
+            ).fetchone()[0]
+            db.executemany(
+                "INSERT INTO job_pages (job_id, page_index, status, updated_at) VALUES (?, ?, 'queued', ?)",
+                ((job_id, index, now) for index in range(page_count)),
+            )
         return job_id
+
+    def recover_interrupted_jobs(self) -> list[dict[str, Any]]:
+        """Move jobs left running by a dead process back to the durable queue."""
+        with self.connect() as db:
+            db.execute(
+                "UPDATE jobs SET status = 'queued', stage = 'recovered', updated_at = ? "
+                "WHERE status = 'running'",
+                (utc_now(),),
+            )
+            rows = db.execute(
+                "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_page_results(self, job_id: str) -> dict[int, dict[str, Any]]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM job_pages WHERE job_id = ? ORDER BY page_index", (job_id,)
+            ).fetchall()
+        results: dict[int, dict[str, Any]] = {}
+        for row in rows:
+            item = dict(row)
+            if item["result_json"]:
+                item["result"] = json.loads(item.pop("result_json"))
+            else:
+                item.pop("result_json", None)
+            results[item["page_index"]] = item
+        return results
+
+    def ensure_job_pages(self, job_id: str, document_id: str) -> None:
+        with self.connect() as db:
+            page_count = db.execute(
+                "SELECT page_count FROM documents WHERE id = ?", (document_id,)
+            ).fetchone()[0]
+            now = utc_now()
+            db.executemany(
+                "INSERT OR IGNORE INTO job_pages (job_id, page_index, status, updated_at) "
+                "VALUES (?, ?, 'queued', ?)",
+                ((job_id, index, now) for index in range(page_count)),
+            )
+
+    def save_page_result(
+        self,
+        job_id: str,
+        page_index: int,
+        *,
+        status: str,
+        result: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> None:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE job_pages SET status = ?, result_json = ?, error = ?, "
+                "attempt = attempt + 1, updated_at = ? WHERE job_id = ? AND page_index = ?",
+                (
+                    status,
+                    json.dumps(result, ensure_ascii=False) if result is not None else None,
+                    error,
+                    utc_now(),
+                    job_id,
+                    page_index,
+                ),
+            )
+
+    def mark_job_pages_running(self, job_id: str) -> None:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE job_pages SET status = 'running', updated_at = ? "
+                "WHERE job_id = ? AND status IN ('queued', 'running')",
+                (utc_now(), job_id),
+            )
 
     def update_job(
         self,
@@ -294,6 +388,9 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
         return
     try:
         store.update_job(job_id, status="running", progress=0.02, stage="inspect")
+        store.ensure_job_pages(job_id, document_id)
+        store.mark_job_pages_running(job_id)
+        checkpoints = store.get_page_results(job_id)
         path = Path(document["path"])
         pages: list[dict[str, Any]] = []
         if document["media_type"] == "application/pdf":
@@ -304,6 +401,16 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                 if store.is_job_cancelled(job_id):
                     pdf.close()
                     return
+                checkpoint = checkpoints.get(index)
+                if checkpoint and checkpoint["status"] == "completed" and checkpoint.get("result"):
+                    pages.append(checkpoint["result"])
+                    store.update_job(
+                        job_id,
+                        status="running",
+                        progress=0.05 + 0.9 * (index + 1) / max(len(pdf), 1),
+                        stage=f"page:{index + 1}/{len(pdf)} (restored)",
+                    )
+                    continue
                 try:
                     width, height = float(page.rect.width), float(page.rect.height)
                     text_blocks = text_blocks_from_pdf_page(page, index, width, height, requested_languages)
@@ -314,28 +421,30 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                         page_source = "tesseract_ocr"
                     else:
                         page_source = "digital_pdf_text"
-                    pages.append(
-                        {
-                            "id": str(uuid.uuid4()),
-                            "page_index": index,
-                            "width": width,
-                            "height": height,
-                            "source": page_source,
-                            "blocks": text_blocks,
-                            "error": None,
-                        }
-                    )
+                    page_result = {
+                        "id": str(uuid.uuid4()),
+                        "page_index": index,
+                        "width": width,
+                        "height": height,
+                        "source": page_source,
+                        "blocks": text_blocks,
+                        "error": None,
+                    }
+                    pages.append(page_result)
+                    store.save_page_result(job_id, index, status="completed", result=page_result)
                 except Exception as page_error:
-                    pages.append(
-                        {
-                            "id": str(uuid.uuid4()),
-                            "page_index": index,
-                            "width": float(page.rect.width),
-                            "height": float(page.rect.height),
-                            "source": "unprocessed",
-                            "blocks": [],
-                            "error": str(page_error),
-                        }
+                    page_result = {
+                        "id": str(uuid.uuid4()),
+                        "page_index": index,
+                        "width": float(page.rect.width),
+                        "height": float(page.rect.height),
+                        "source": "unprocessed",
+                        "blocks": [],
+                        "error": str(page_error),
+                    }
+                    pages.append(page_result)
+                    store.save_page_result(
+                        job_id, index, status="failed", result=page_result, error=str(page_error)
                     )
                 store.update_job(
                     job_id,
@@ -347,12 +456,15 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
         else:
             if store.is_job_cancelled(job_id):
                 return
-            with Image.open(path) as image:
-                image.load()
-                width, height = image.size
-                blocks = ocr_image(image, 0, requested_languages)
-            pages.append(
-                {
+            checkpoint = checkpoints.get(0)
+            if checkpoint and checkpoint["status"] == "completed" and checkpoint.get("result"):
+                pages.append(checkpoint["result"])
+            else:
+                with Image.open(path) as image:
+                    image.load()
+                    width, height = image.size
+                    blocks = ocr_image(image, 0, requested_languages)
+                page_result = {
                     "id": str(uuid.uuid4()),
                     "page_index": 0,
                     "width": width,
@@ -361,7 +473,8 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                     "blocks": blocks,
                     "error": None,
                 }
-            )
+                pages.append(page_result)
+                store.save_page_result(job_id, 0, status="completed", result=page_result)
             store.update_job(job_id, status="running", progress=0.95, stage="page:1/1")
 
         structure = {
@@ -405,6 +518,39 @@ def public_document(document: dict[str, Any]) -> dict[str, Any]:
 def create_app(data_dir: Path | None = None) -> FastAPI:
     app = FastAPI(title="Paper Document API", version="0.1.0")
     app.state.store = Store(data_dir or Path(os.getenv("PAPER_DATA_DIR", "./data")))
+
+    @app.middleware("http")
+    async def require_api_token(request: Request, call_next):
+        configured_token = os.getenv("PAPER_API_TOKEN", "").strip()
+        auth_required = os.getenv("PAPER_REQUIRE_AUTH", "0").lower() in {"1", "true", "yes"}
+        public_paths = {"/health", "/ready", "/docs", "/openapi.json", "/redoc"}
+        if request.url.path not in public_paths and (configured_token or auth_required):
+            if not configured_token:
+                return JSONResponse(
+                    status_code=500,
+                    content={"detail": "PAPER_API_TOKEN must be configured when authentication is required."},
+                )
+            authorization = request.headers.get("authorization", "")
+            scheme, _, presented = authorization.partition(" ")
+            if scheme.lower() != "bearer" or not hmac.compare_digest(presented, configured_token):
+                return JSONResponse(status_code=401, content={"detail": "Authentication required."})
+        return await call_next(request)
+
+    @app.on_event("startup")
+    async def recover_pending_jobs() -> None:
+        jobs = app.state.store.recover_interrupted_jobs()
+
+        async def run_recovery() -> None:
+            for job in jobs:
+                await asyncio.to_thread(
+                    analyze_document,
+                    app.state.store,
+                    job["document_id"],
+                    job["id"],
+                    ["ara", "fra", "eng"],
+                )
+
+        app.state.recovery_task = asyncio.create_task(run_recovery())
 
     @app.get("/health")
     def health() -> dict[str, str]:
