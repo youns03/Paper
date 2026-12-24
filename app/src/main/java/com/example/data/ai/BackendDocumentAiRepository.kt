@@ -161,8 +161,28 @@ class BackendDocumentAiRepository(
             throw BackendApiException(null, "أُلغيت معالجة المستند بناءً على طلب المستخدم.")
         }
 
-        val structure = job.result
-            ?: callApi("جلب نتيجة التحليل من الخادم") { api.getStructure(uploaded.id) }
+        var structure = job.result
+            ?: callApi("جلب فهرس المستند من الخادم") { api.getStructureManifest(uploaded.id) }
+
+        // Long PDFs keep page payloads on the backend. Fetch each persisted page
+        // separately so neither the HTTP response nor Moshi must decode a 200-page blob.
+        if (structure.pagesPaged || (structure.pages.isEmpty() && structure.pageCount > 0)) {
+            val pages = ArrayList<com.example.data.remote.BackendPage>(structure.pageCount)
+            for (pageIndex in 0 until structure.pageCount) {
+                currentCoroutineContext().ensureActive()
+                val page = callApi("جلب الصفحة ${pageIndex + 1} من ${structure.pageCount}") {
+                    api.getStructurePage(uploaded.id, pageIndex)
+                }
+                pages += page
+                onProgress(
+                    BackendOcrProgress(
+                        stage = "download_page:${pageIndex + 1}/${structure.pageCount}",
+                        progress = (pageIndex + 1).toFloat() / structure.pageCount.coerceAtLeast(1)
+                    )
+                )
+            }
+            structure = structure.copy(pages = pages, pagesPaged = false)
+        }
         cachedStructure = structure
 
         return structure.pages.associate { page ->
