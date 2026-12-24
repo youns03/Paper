@@ -199,33 +199,73 @@ object PdfProcessor {
             PdfRenderer(pfd).use { renderer ->
                 val safeIndex = pageIndex.coerceIn(0, (renderer.pageCount - 1).coerceAtLeast(0))
                 renderer.openPage(safeIndex).use { page ->
-                    val scale = maxWidthPx.toFloat() / page.width.coerceAtLeast(1)
-                    val renderW = max(360, min(1400, (page.width * scale).toInt()))
-                    val renderH = max(480, (page.height * (renderW.toFloat() / page.width.coerceAtLeast(1))).toInt())
-                    val bitmap = Bitmap.createBitmap(renderW, renderH, Bitmap.Config.ARGB_8888)
-                    val canvas = Canvas(bitmap)
-                    canvas.drawColor(Color.WHITE)
-                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-
-                    val outFile = File(outputDir, "original_page_$safeIndex.png")
-                    FileOutputStream(outFile).use { stream ->
-                        bitmap.compress(Bitmap.CompressFormat.PNG, 92, stream)
-                    }
-
-                    val classification = classifyBitmap(bitmap)
-                    bitmap.recycle()
-
-                    return RenderedPageResult(
-                        pageIndex = safeIndex,
-                        widthPx = renderW,
-                        heightPx = renderH,
-                        bitmapPath = outFile.absolutePath,
-                        classifiedType = classification.first,
-                        inkDensity = classification.second,
-                        tableLikelihood = classification.third
-                    )
+                    return renderOpenedPage(page, outputDir, safeIndex, maxWidthPx)
                 }
             }
+        }
+    }
+
+    /**
+     * Renders a multi-page PDF with one PdfRenderer/PFD lifecycle instead of
+     * reopening and reparsing the PDF for every page. Only one Bitmap is live
+     * at a time; the returned objects contain file paths and small metadata.
+     */
+    fun renderPages(
+        pdfPath: String,
+        outputDir: File,
+        pageCount: Int,
+        maxWidthPx: Int = 1080,
+        onPageRendered: (RenderedPageResult) -> Unit = {}
+    ): List<RenderedPageResult> {
+        val results = ArrayList<RenderedPageResult>(pageCount.coerceAtLeast(0))
+        val file = File(pdfPath)
+        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            PdfRenderer(pfd).use { renderer ->
+                val total = min(pageCount.coerceAtLeast(0), renderer.pageCount)
+                for (index in 0 until total) {
+                    val result = renderer.openPage(index).use { page ->
+                        renderOpenedPage(page, outputDir, index, maxWidthPx)
+                    }
+                    results += result
+                    onPageRendered(result)
+                }
+            }
+        }
+        return results
+    }
+
+    private fun renderOpenedPage(
+        page: PdfRenderer.Page,
+        outputDir: File,
+        pageIndex: Int,
+        maxWidthPx: Int
+    ): RenderedPageResult {
+        val scale = maxWidthPx.toFloat() / page.width.coerceAtLeast(1)
+        val renderW = max(360, min(1400, (page.width * scale).toInt()))
+        val renderH = max(480, (page.height * (renderW.toFloat() / page.width.coerceAtLeast(1))).toInt())
+        val bitmap = Bitmap.createBitmap(renderW, renderH, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = Canvas(bitmap)
+            canvas.drawColor(Color.WHITE)
+            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+
+            val outFile = File(outputDir, "original_page_$pageIndex.png")
+            FileOutputStream(outFile).use { stream ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 92, stream)
+            }
+
+            val classification = classifyBitmap(bitmap)
+            return RenderedPageResult(
+                pageIndex = pageIndex,
+                widthPx = renderW,
+                heightPx = renderH,
+                bitmapPath = outFile.absolutePath,
+                classifiedType = classification.first,
+                inkDensity = classification.second,
+                tableLikelihood = classification.third
+            )
+        } finally {
+            bitmap.recycle()
         }
     }
 
