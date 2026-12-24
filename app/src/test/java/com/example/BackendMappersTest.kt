@@ -62,6 +62,28 @@ class BackendMappersTest {
     }
 
     @Test
+    fun `digital PDF table maps rows and RTL metadata`() {
+        val block = BackendMappers.toDocumentBlock(
+            BackendBlock(
+                id = "table-1",
+                type = "table",
+                source = "digital_pdf_table",
+                direction = "rtl",
+                tableData = com.example.data.remote.BackendTableData(
+                    rows = listOf(listOf("المادة", "القيمة"), listOf("أ", "١٢")),
+                    hasHeaderRow = true,
+                    isRtl = true
+                )
+            )
+        )
+        assertEquals(BlockType.TABLE, block.type)
+        assertEquals(listOf(listOf("المادة", "القيمة"), listOf("أ", "١٢")), block.tableData?.rows)
+        assertEquals(true, block.tableData?.hasHeaderRow)
+        assertEquals(true, block.tableData?.isRtl)
+        assertEquals("digital_pdf_table", block.sourceNote)
+    }
+
+    @Test
     fun `unknown backend block type degrades to paragraph`() {
         assertEquals(BlockType.PARAGRAPH, BackendMappers.toBlockType("mystery_type"))
         assertEquals(BlockType.HEADING_1, BackendMappers.toBlockType("heading"))
@@ -115,7 +137,8 @@ class BackendMappersTest {
                   "confidence": 1.0,
                   "reading_order": 0,
                   "bbox": [0.1, 0.1, 0.8, 0.2],
-                  "source": "digital_pdf_text"
+                  "source": "digital_pdf_text",
+                  "table_data": null
                 }],
                 "error": null
               }]
