@@ -237,7 +237,7 @@ def test_require_auth_fails_closed_when_secret_is_missing(
     tmp_path: Path,
 ) -> None:
     monkeypatch.delenv("PAPER_API_TOKEN", raising=False)
-    monkeypatch.setenv("PAPER_REQUIRE_AUTH", "1")
+    monkeypatch.delenv("PAPER_REQUIRE_AUTH", raising=False)
     client = TestClient(create_app(tmp_path / "server-data"))
 
     assert client.get("/health").status_code == 200
