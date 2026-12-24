@@ -29,7 +29,7 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
-For an Android phone on the same trusted private LAN, set PAPER_BIND_HOST=0.0.0.0 in .env and allow the port only on that LAN. Keep the shared Bearer token configured. Do not expose this port directly to the public internet. The Compose profile is not a substitute for a public HTTPS reverse proxy, external rate limiting, backup policy, monitoring, and a multi-user identity layer.
+For an Android phone running a Debug build on the same trusted private LAN, set PAPER_BIND_HOST=0.0.0.0 in .env and allow the port only on that LAN. Use the host's private IP in Android Settings. Release builds reject HTTP and require HTTPS. Keep the shared Bearer token configured. Do not expose this port directly to the public internet. The Compose profile is not a substitute for a public HTTPS reverse proxy, external rate limiting, backup policy, monitoring, and a multi-user identity layer.
 
 Manual Docker run (from this directory):
 
