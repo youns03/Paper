@@ -143,7 +143,7 @@ class BackendDocumentAiRepository(
             .filterNotNull()
             .distinct()
             .joinToString(",")
-            .ifBlank { "ara,fra,eng" }
+            .ifBlank { "ara" }
 
         var job = callApi("بدء تحليل المستند على الخادم") {
             api.analyzeDocument(uploaded.id, languagesParam)
