@@ -14,6 +14,7 @@ import com.example.data.local.VersionEntity
 import com.example.data.pdf.ImageEnhancer
 import com.example.data.pdf.PdfInspectionResult
 import com.example.data.pdf.PdfProcessor
+import com.example.data.pdf.PdfDigitalTextExtractor
 import com.example.data.pdf.SamplePdfGenerator
 import com.example.data.quality.QualityEngine
 import com.example.domain.model.DocumentPage

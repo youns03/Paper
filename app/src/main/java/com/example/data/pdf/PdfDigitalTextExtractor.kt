@@ -15,7 +15,6 @@ import com.tom_roush.pdfbox.text.TextPosition
 import java.io.File
 import java.io.IOException
 import kotlin.math.max
-import kotlin.math.min
 
 /**
  * Extracts a selectable PDF text layer without sending those pages to Gemini.
