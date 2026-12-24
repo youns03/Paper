@@ -175,7 +175,7 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
         Return only the JSON object matching the response schema.
     """.trimIndent()
 
-    private fun responseFormat(): JSONObject {
+    private fun responseFormat(): JSONArray {
         val block = JSONObject().put("type", "object").put("additionalProperties", false)
             .put("properties", JSONObject()
                 .put("type", JSONObject().put("type", "string").put("enum", JSONArray(listOf(
@@ -302,7 +302,7 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
     private suspend fun post(
         key: String,
         input: JSONArray,
-        format: JSONObject? = null
+        format: JSONArray? = null
     ): String {
         val body=JSONObject()
             .put("model", DEFAULT_MODEL)

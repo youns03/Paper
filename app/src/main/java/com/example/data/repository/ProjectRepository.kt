@@ -352,7 +352,6 @@ class ProjectRepository(
                     )
                     saveDocument(doc, status = "PROCESSING")
                 } catch (error: kotlinx.coroutines.CancellationException) {
-                    saveDocument(doc, status = "PROCESSING")
                     throw error
                 } catch (error: Exception) {
                     updateStage(
@@ -366,6 +365,13 @@ class ProjectRepository(
                     saveDocument(doc, status = "ERROR")
                 }
             }
+        }
+
+        // A failed OCR stage must remain an error; never present a document
+        // with no/partial extraction as a successful reconstructed project.
+        if (doc.stages.firstOrNull { it.id == StageId.OCR_LAYOUT }?.status == StageStatus.FAILED) {
+            saveDocument(doc, status = "ERROR")
+            return@withContext doc
         }
 
         // Stage 5: Document Reconstruction
