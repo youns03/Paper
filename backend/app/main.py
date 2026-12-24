@@ -30,6 +30,10 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class DocumentBusyError(RuntimeError):
+    """Raised when a document still has queued or running analysis jobs."""
+
+
 class Store:
     """Small SQLite persistence layer for document metadata, structures, and job state."""
 
@@ -89,6 +93,7 @@ class Store:
     def connect(self) -> Iterator[sqlite3.Connection]:
         db = sqlite3.connect(self.db_path, timeout=15)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
         try:
             yield db
             db.commit()
@@ -295,10 +300,26 @@ class Store:
         return bool(row and row["status"] == "cancelled")
 
     def delete_document(self, document_id: str) -> dict[str, Any] | None:
-        document = self.get_document(document_id)
-        if document is None:
-            return None
+        # Keep this check and deletion in one write transaction so a worker
+        # cannot claim a queued job between the check and deleting its source.
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT * FROM documents WHERE id = ?", (document_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            active = db.execute(
+                "SELECT 1 FROM jobs WHERE document_id = ? "
+                "AND status IN ('queued', 'running') LIMIT 1",
+                (document_id,),
+            ).fetchone()
+            if active is not None:
+                raise DocumentBusyError(
+                    "Cancel or wait for active document jobs before deleting this document."
+                )
+            document = dict(row)
+            # job_pages are removed by ON DELETE CASCADE after PRAGMA foreign_keys.
             db.execute("DELETE FROM jobs WHERE document_id = ?", (document_id,))
             db.execute("DELETE FROM documents WHERE id = ?", (document_id,))
         return document
@@ -899,7 +920,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.delete("/documents/{document_id}", status_code=204)
     def delete_document(document_id: str) -> Response:
-        document = app.state.store.delete_document(document_id)
+        try:
+            document = app.state.store.delete_document(document_id)
+        except DocumentBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if document is None:
             raise HTTPException(status_code=404, detail="Document not found.")
         Path(document["path"]).unlink(missing_ok=True)
