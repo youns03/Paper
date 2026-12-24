@@ -316,10 +316,24 @@ class ProjectRepository(
             saveDocument(doc, status = "PROCESSING")
         }
 
-        // Stage 2: Render & Classify Pages
+        // Stage 2: extract selectable PDF text locally, then render and classify pages.
         if (startIndex <= 1) {
             val t0 = System.currentTimeMillis()
-            updateStage(StageId.ANALYZE_PAGES, StageStatus.RUNNING, 0.1f, "تصيير وتحليل نوع كل صفحة...")
+            updateStage(
+                StageId.ANALYZE_PAGES,
+                StageStatus.RUNNING,
+                0.05f,
+                "استخراج النص الرقمي المحلي ثم تحليل الصفحات..."
+            )
+
+            // PDFBox reads the embedded text layer once for the whole file using bounded
+            // heap memory and temporary-file buffering. Unreadable PDFs fall back to Gemini OCR.
+            val localTextByPage = runCatching {
+                PdfDigitalTextExtractor.extract(context, File(doc.originalFilePath))
+            }.getOrElse {
+                emptyMap()
+            }
+
             val pages = mutableListOf<DocumentPage>()
             val total = doc.metadata.pageCount.coerceAtLeast(1)
             PdfProcessor.renderPages(
@@ -327,6 +341,16 @@ class ProjectRepository(
                 outputDir = dir,
                 pageCount = total
             ) { rendered ->
+                // Tables, charts, mixed-image pages, and scanned pages stay on the Gemini path.
+                // The local text layer is only accepted for pages classified as regular digital text.
+                val localBlocks = if (rendered.classifiedType == PageType.DIGITAL_TEXT) {
+                    localTextByPage[rendered.pageIndex].orEmpty()
+                        .takeIf(PdfDigitalTextExtractor::hasUsableText)
+                        .orEmpty()
+                } else {
+                    emptyList()
+                }
+                val isLocallyComplete = localBlocks.isNotEmpty()
                 pages.add(
                     DocumentPage(
                         pageIndex = rendered.pageIndex,
@@ -335,19 +359,31 @@ class ProjectRepository(
                         pageType = rendered.classifiedType,
                         detectedLanguages = doc.metadata.detectedLanguages,
                         originalImagePath = rendered.bitmapPath,
-                        enhancedImagePath = rendered.bitmapPath
+                        enhancedImagePath = rendered.bitmapPath,
+                        blocks = localBlocks,
+                        averageConfidence = if (localBlocks.isEmpty()) 0f
+                            else localBlocks.map { it.confidence }.average().toFloat(),
+                        ocrCompleted = isLocallyComplete
                     )
                 )
                 val current = pages.size
+                val locallyExtracted = pages.count { it.ocrCompleted }
                 updateStage(
                     StageId.ANALYZE_PAGES,
                     StageStatus.RUNNING,
                     current.toFloat() / total,
-                    "تحليل الصفحة $current من $total (${rendered.classifiedType.name})"
+                    "تحليل الصفحة $current من $total — استخراج محلي: $locallyExtracted"
                 )
             }
             doc = doc.copy(pages = pages)
-            updateStage(StageId.ANALYZE_PAGES, StageStatus.COMPLETED, 1f, "اكتمل تصنيف ${pages.size} صفحات", System.currentTimeMillis() - t0)
+            val localPageCount = pages.count { it.ocrCompleted }
+            updateStage(
+                StageId.ANALYZE_PAGES,
+                StageStatus.COMPLETED,
+                1f,
+                "تم تحليل ${pages.size} صفحة؛ استُخرج النص محليًا من $localPageCount صفحة",
+                System.currentTimeMillis() - t0
+            )
             saveDocument(doc, status = "PROCESSING")
         }
 
@@ -391,63 +427,86 @@ class ProjectRepository(
             saveDocument(doc, status = "PROCESSING")
         }
 
-        // Stage 4: OCR & layout extraction through the user's Gemini API key.
+        // Stage 4: OCR remaining image pages through Gemini; digital text pages are already complete.
         if (startIndex <= 3) {
             val t0 = System.currentTimeMillis()
+            val pendingPageCount = doc.pages.count { !it.ocrCompleted }
             val geminiRepo = aiRepository as? GeminiDocumentAiRepository
-            if (geminiRepo == null || !geminiRepo.isLiveAiConnected) {
-                updateStage(
-                    StageId.OCR_LAYOUT,
-                    StageStatus.FAILED,
-                    1f,
-                    "تعذّر بدء OCR: أضف مفتاح Gemini صالحًا من الإعدادات.",
-                    System.currentTimeMillis() - t0,
-                    "Gemini API key is not configured."
-                )
-                saveDocument(doc, status = "ERROR")
-            } else {
-                updateStage(StageId.OCR_LAYOUT, StageStatus.RUNNING, 0.02f, "الاتصال بـ Gemini وتجهيز صفحات المستند...")
-                try {
-                    val analyzedPages = geminiRepo.analyzeDocument(
-                        pages = doc.pages,
-                        selectedLanguages = doc.metadata.detectedLanguages
-                    ) { completedPage, completedCount, totalPages ->
-                        val updatedPages = doc.pages.map { page ->
-                            if (page.pageIndex == completedPage.pageIndex) completedPage else page
-                        }
-                        doc = doc.copy(pages = updatedPages, isPlaceholderAiUsed = false)
-                        // Durable checkpoint after each successful page.
-                        savePageCheckpoint(doc, completedPage, status = "PROCESSING")
-                        val progress = completedCount.toFloat() / totalPages.coerceAtLeast(1)
-                        updateStage(
-                            StageId.OCR_LAYOUT,
-                            StageStatus.RUNNING,
-                            (0.05f + 0.9f * progress).coerceIn(0f, 0.99f),
-                            "اكتمل OCR للصفحة ${completedPage.pageIndex + 1} من $totalPages عبر Gemini."
-                        )
-                    }
-                    doc = doc.copy(pages = analyzedPages, isPlaceholderAiUsed = false)
-                    val totalBlocks = analyzedPages.sumOf { it.blocks.size }
+
+            when {
+                pendingPageCount == 0 -> {
                     updateStage(
                         StageId.OCR_LAYOUT,
                         StageStatus.COMPLETED,
                         1f,
-                        "اكتمل استخراج $totalBlocks عنصرًا من ${analyzedPages.size} صفحة عبر Gemini.",
+                        "اكتمل استخراج النص المحلي من جميع صفحات PDF دون الحاجة إلى Gemini.",
                         System.currentTimeMillis() - t0
                     )
                     saveDocument(doc, status = "PROCESSING")
-                } catch (error: kotlinx.coroutines.CancellationException) {
-                    throw error
-                } catch (error: Exception) {
+                }
+
+                geminiRepo == null || !geminiRepo.isLiveAiConnected -> {
+                    val message = "توجد $pendingPageCount صفحة مصوّرة أو معقدة تحتاج OCR عبر Gemini. أضف مفتاح Gemini من الإعدادات ثم استأنف المعالجة."
                     updateStage(
                         StageId.OCR_LAYOUT,
                         StageStatus.FAILED,
                         1f,
-                        "توقفت معالجة Gemini. الصفحات المكتملة محفوظة ويمكن استئناف الباقي.",
+                        message,
                         System.currentTimeMillis() - t0,
-                        error.message ?: error.javaClass.simpleName
+                        "Gemini API key is not configured for remaining image pages."
                     )
                     saveDocument(doc, status = "ERROR")
+                }
+
+                else -> {
+                    updateStage(
+                        StageId.OCR_LAYOUT,
+                        StageStatus.RUNNING,
+                        0.02f,
+                        "تم استخراج النص الرقمي محليًا؛ يجري الآن OCR للصفحات المصوّرة المتبقية عبر Gemini..."
+                    )
+                    try {
+                        val analyzedPages = geminiRepo.analyzeDocument(
+                            pages = doc.pages,
+                            selectedLanguages = doc.metadata.detectedLanguages
+                        ) { completedPage, completedCount, totalPages ->
+                            val updatedPages = doc.pages.map { page ->
+                                if (page.pageIndex == completedPage.pageIndex) completedPage else page
+                            }
+                            doc = doc.copy(pages = updatedPages, isPlaceholderAiUsed = false)
+                            // Durable page-level checkpoint after each successful Gemini page.
+                            savePageCheckpoint(doc, completedPage, status = "PROCESSING")
+                            val progress = completedCount.toFloat() / totalPages.coerceAtLeast(1)
+                            updateStage(
+                                StageId.OCR_LAYOUT,
+                                StageStatus.RUNNING,
+                                (0.05f + 0.9f * progress).coerceIn(0f, 0.99f),
+                                "اكتمل OCR للصفحة ${completedPage.pageIndex + 1} من $totalPages عبر Gemini."
+                            )
+                        }
+                        doc = doc.copy(pages = analyzedPages, isPlaceholderAiUsed = false)
+                        val totalBlocks = analyzedPages.sumOf { it.blocks.size }
+                        updateStage(
+                            StageId.OCR_LAYOUT,
+                            StageStatus.COMPLETED,
+                            1f,
+                            "اكتمل استخراج $totalBlocks عنصرًا؛ شملت المعالجة المحلية وGemini ${analyzedPages.size} صفحة.",
+                            System.currentTimeMillis() - t0
+                        )
+                        saveDocument(doc, status = "PROCESSING")
+                    } catch (error: kotlinx.coroutines.CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        updateStage(
+                            StageId.OCR_LAYOUT,
+                            StageStatus.FAILED,
+                            1f,
+                            "توقفت معالجة Gemini. الصفحات المكتملة محفوظة ويمكن استئناف الباقي.",
+                            System.currentTimeMillis() - t0,
+                            error.message ?: error.javaClass.simpleName
+                        )
+                        saveDocument(doc, status = "ERROR")
+                    }
                 }
             }
         }

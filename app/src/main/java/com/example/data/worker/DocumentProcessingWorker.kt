@@ -96,21 +96,6 @@ class DocumentProcessingWorker(
         var document: ProjectDocument = repository.loadDocument(projectId)
             ?: return Result.failure(workDataOf(KEY_ERROR to "تعذّر العثور على نسخة المشروع المحفوظة."))
 
-        if (preferences.geminiApiKey.isBlank()) {
-            val failed = document.copy(
-                stages = document.stages.map { stage ->
-                    if (stage.id == StageId.OCR_LAYOUT) stage.copy(
-                        status = StageStatus.FAILED,
-                        progress = 1f,
-                        message = "أضف مفتاح Gemini من الإعدادات ثم أعد المحاولة.",
-                        errorDetail = "Gemini API key is not configured."
-                    ) else stage
-                }
-            )
-            repository.saveDocument(failed, status = "ERROR")
-            return Result.failure(workDataOf(KEY_ERROR to "أضف مفتاح Gemini من الإعدادات ثم أعد المحاولة."))
-        }
-
         val requestedStart = inputData.getString(KEY_START_STAGE)
             ?.let { name -> runCatching { StageId.valueOf(name) }.getOrNull() }
         val forceStartStage = inputData.getBoolean(KEY_FORCE_START_STAGE, false)

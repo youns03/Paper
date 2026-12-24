@@ -164,7 +164,7 @@ data class DocumentPage(
     val skewAngleDeg: Float = 0f,
     val averageConfidence: Float = 0f,
     val blocks: List<DocumentBlock> = emptyList(),
-    /** True after Gemini successfully handled this page, including blank pages. */
+    /** True after a local text layer or Gemini has completely handled this page, including blank pages. */
     val ocrCompleted: Boolean = false
 )
 
