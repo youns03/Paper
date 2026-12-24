@@ -72,16 +72,19 @@ def test_extracts_editable_table_from_digital_pdf(tmp_path: Path) -> None:
     page = pdf.new_page(width=595, height=842)
 
     verticals = [60, 260, 460]
-    horizontals = [120, 170, 220]
-    for x in verticals:
+    horizontals = [120, 160, 200, 240]
+    page.draw_rect(fitz.Rect(verticals[0], horizontals[0], verticals[-1], horizontals[-1]), width=1)
+    for x in verticals[1:-1]:
         page.draw_line((x, horizontals[0]), (x, horizontals[-1]), color=(0, 0, 0), width=1)
-    for y in horizontals:
+    for y in horizontals[1:-1]:
         page.draw_line((verticals[0], y), (verticals[-1], y), color=(0, 0, 0), width=1)
 
-    page.insert_text((80, 151), "Item", fontsize=12)
-    page.insert_text((280, 151), "Amount", fontsize=12)
-    page.insert_text((80, 201), "Paper", fontsize=12)
-    page.insert_text((280, 201), "125", fontsize=12)
+    page.insert_text((80, 145), "Item", fontsize=12)
+    page.insert_text((280, 145), "Amount", fontsize=12)
+    page.insert_text((80, 185), "Paper", fontsize=12)
+    page.insert_text((280, 185), "125", fontsize=12)
+    page.insert_text((80, 225), "Service", fontsize=12)
+    page.insert_text((280, 225), "250", fontsize=12)
     pdf.save(source)
     pdf.close()
 
@@ -106,8 +109,8 @@ def test_extracts_editable_table_from_digital_pdf(tmp_path: Path) -> None:
         assert tables[0]["table_data"]["rows"] == [
             ["Item", "Amount"],
             ["Paper", "125"],
+            ["Service", "250"],
         ]
-
 
 def test_rejects_file_with_pdf_extension_but_invalid_content(tmp_path: Path) -> None:
     client = TestClient(create_app(tmp_path / "server-data"))
