@@ -405,11 +405,10 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         )
                     }
-                    if (completedPages != observedCompletedPages || stage != observedStage ||
-                        work.state.isFinished
-                    ) {
-                        observedCompletedPages = completedPages
-                        observedStage = stage
+                    val stageChanged = stage != observedStage
+                    observedCompletedPages = completedPages
+                    observedStage = stage
+                    if (stageChanged || work.state.isFinished) {
                         runCatching { repo.loadDocument(projectId) }.getOrNull()?.let { latest ->
                             if (_activeDocument.value?.id == projectId) {
                                 _activeDocument.value = latest

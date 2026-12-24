@@ -9,6 +9,7 @@ import com.example.data.ai.GeminiDocumentAiRepository
 import com.example.data.export.DocumentExporter
 import com.example.data.local.ProjectDao
 import com.example.data.local.ProjectEntity
+import com.example.data.local.DocumentPageEntity
 import com.example.data.local.VersionEntity
 import com.example.data.pdf.ImageEnhancer
 import com.example.data.pdf.PdfInspectionResult
@@ -51,6 +52,7 @@ class ProjectRepository(
         .addLast(KotlinJsonAdapterFactory())
         .build()
     private val docAdapter = moshi.adapter(ProjectDocument::class.java)
+    private val pageAdapter = moshi.adapter(DocumentPage::class.java)
 
     val projectSummaries: Flow<List<ProjectSummary>> = dao.observeAllProjects().map { list ->
         list.map { e ->
@@ -90,8 +92,29 @@ class ProjectRepository(
         withContext(Dispatchers.IO) { SamplePdfGenerator.generateArabicSamplePdf(context, projectId) }
 
     suspend fun loadDocument(projectId: String): ProjectDocument? = withContext(Dispatchers.IO) {
-        dao.getProjectById(projectId)?.let { entity ->
-            runCatching { docAdapter.fromJson(entity.documentJson) }.getOrNull()
+        val entity = dao.getProjectById(projectId) ?: return@withContext null
+        val storedDocument = runCatching { docAdapter.fromJson(entity.documentJson) }.getOrNull()
+            ?: return@withContext null
+        val pageRows = dao.getPagesForProject(projectId)
+
+        if (pageRows.isEmpty() && storedDocument.pages.isNotEmpty()) {
+            // Lazy, non-destructive migration for projects saved by database schema v1.
+            val pageEntities = storedDocument.pages.map { page ->
+                DocumentPageEntity(projectId, page.pageIndex, pageAdapter.toJson(page))
+            }
+            dao.replaceProjectAndPages(
+                entity.copy(documentJson = docAdapter.toJson(storedDocument.copy(pages = emptyList()))),
+                pageEntities
+            )
+            storedDocument
+        } else if (pageRows.isNotEmpty()) {
+            val pages = pageRows.map { row ->
+                pageAdapter.fromJson(row.pageJson)
+                    ?: throw IllegalStateException("تعذّر قراءة بيانات الصفحة ${row.pageIndex + 1}.")
+            }
+            storedDocument.copy(pages = pages)
+        } else {
+            storedDocument
         }
     }
 
@@ -123,10 +146,70 @@ class ProjectRepository(
                     ?: updatedDoc.pages.firstOrNull()?.originalImagePath,
                 hasIssues = issues.isNotEmpty(),
                 updatedAt = updatedDoc.metadata.updatedAt,
-                documentJson = docAdapter.toJson(updatedDoc)
+                // Page payloads live in document_pages so a single OCR checkpoint never rewrites
+                // every already-processed page.
+                documentJson = docAdapter.toJson(updatedDoc.copy(pages = emptyList()))
             )
-            dao.upsertProject(entity)
+            val pageEntities = updatedDoc.pages.map { page ->
+                DocumentPageEntity(updatedDoc.id, page.pageIndex, pageAdapter.toJson(page))
+            }
+            dao.replaceProjectAndPages(entity, pageEntities)
         }
+
+    /**
+     * Saves project metadata and one completed OCR page in a single Room transaction.
+     * This prevents O(n²) whole-document JSON rewrites for long PDFs.
+     */
+    suspend fun savePageCheckpoint(
+        document: ProjectDocument,
+        completedPage: DocumentPage,
+        status: String = "PROCESSING"
+    ) = withContext(Dispatchers.IO) {
+        val updatedDoc = document.copy(
+            metadata = document.metadata.copy(updatedAt = System.currentTimeMillis())
+        )
+        val existing = dao.getProjectById(updatedDoc.id)
+        val previousPage = dao.getPageForProject(updatedDoc.id, completedPage.pageIndex)
+            ?.let { pageAdapter.fromJson(it.pageJson) }
+        val previousBlockCount = existing?.blockCount ?: 0
+        val previousPageBlockCount = previousPage?.blocks?.size ?: 0
+        val newPageBlockCount = completedPage.blocks.size
+        val updatedBlockCount = (previousBlockCount - previousPageBlockCount + newPageBlockCount)
+            .coerceAtLeast(0)
+        val previousConfidenceSum = (existing?.averageConfidence ?: 0f) * previousBlockCount
+        val previousPageConfidenceSum = previousPage?.blocks?.sumOf { it.confidence.toDouble() } ?: 0.0
+        val newPageConfidenceSum = completedPage.blocks.sumOf { it.confidence.toDouble() }
+        val updatedConfidenceSum = previousConfidenceSum - previousPageConfidenceSum + newPageConfidenceSum
+        val updatedAverageConfidence = if (updatedBlockCount == 0) 0f
+            else (updatedConfidenceSum / updatedBlockCount).toFloat()
+        val pageHasIssues = QualityEngine.analyzeDocument(updatedDoc.copy(pages = listOf(completedPage))).isNotEmpty()
+
+        val entity = ProjectEntity(
+            id = updatedDoc.id,
+            title = updatedDoc.metadata.title.ifBlank { updatedDoc.metadata.sourceFileName },
+            sourceFileName = updatedDoc.metadata.sourceFileName,
+            pageCount = updatedDoc.pages.size.coerceAtLeast(updatedDoc.metadata.pageCount),
+            blockCount = updatedBlockCount,
+            fileSizeBytes = updatedDoc.metadata.fileSizeBytes,
+            languagesCsv = updatedDoc.metadata.detectedLanguages.joinToString(","),
+            reconstructionMode = updatedDoc.reconstructionMode.name,
+            templateId = updatedDoc.templateId.name,
+            status = status,
+            averageConfidence = updatedAverageConfidence,
+            thumbnailPath = if (completedPage.pageIndex == 0) {
+                completedPage.enhancedImagePath ?: completedPage.originalImagePath
+            } else {
+                existing?.thumbnailPath
+            },
+            hasIssues = (existing?.hasIssues == true) || pageHasIssues,
+            updatedAt = updatedDoc.metadata.updatedAt,
+            documentJson = docAdapter.toJson(updatedDoc.copy(pages = emptyList()))
+        )
+        dao.upsertProjectAndPage(
+            entity,
+            DocumentPageEntity(updatedDoc.id, completedPage.pageIndex, pageAdapter.toJson(completedPage))
+        )
+    }
 
     suspend fun saveVersionSnapshot(document: ProjectDocument, label: String) =
         withContext(Dispatchers.IO) {
@@ -163,8 +246,7 @@ class ProjectRepository(
     }
 
     suspend fun deleteProject(projectId: String) = withContext(Dispatchers.IO) {
-        dao.deleteVersionsForProject(projectId)
-        dao.deleteProjectById(projectId)
+        dao.deleteProjectData(projectId)
         val dir = File(context.filesDir, "projects/$projectId")
         if (dir.exists()) dir.deleteRecursively()
     }
@@ -335,7 +417,7 @@ class ProjectRepository(
                         }
                         doc = doc.copy(pages = updatedPages, isPlaceholderAiUsed = false)
                         // Durable checkpoint after each successful page.
-                        saveDocument(doc, status = "PROCESSING")
+                        savePageCheckpoint(doc, completedPage, status = "PROCESSING")
                         val progress = completedCount.toFloat() / totalPages.coerceAtLeast(1)
                         updateStage(
                             StageId.OCR_LAYOUT,
