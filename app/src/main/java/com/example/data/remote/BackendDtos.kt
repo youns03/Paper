@@ -83,6 +83,13 @@ data class BackendPage(
 )
 
 @JsonClass(generateAdapter = true)
+data class BackendTableData(
+    val rows: List<List<String>> = emptyList(),
+    @Json(name = "has_header_row") val hasHeaderRow: Boolean = true,
+    @Json(name = "is_rtl") val isRtl: Boolean = false
+)
+
+@JsonClass(generateAdapter = true)
 data class BackendBlock(
     val id: String = "",
     @Json(name = "page_index") val pageIndex: Int = 0,
@@ -101,8 +108,9 @@ data class BackendBlock(
     @Json(name = "reading_order") val readingOrder: Int = 0,
     /** Normalized [left, top, right, bottom] in 0..1 relative to the page. */
     val bbox: List<Float> = emptyList(),
-    /** digital_pdf_text | tesseract_ocr */
-    val source: String = ""
+    /** digital_pdf_text | digital_pdf_table | tesseract_ocr */
+    val source: String = "",
+    @Json(name = "table_data") val tableData: BackendTableData? = null
 )
 
 /** Error envelope returned by FastAPI (`{"detail": "..."}`), or a local fallback. */
