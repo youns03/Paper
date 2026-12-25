@@ -69,6 +69,12 @@ object DocumentExportGuard {
         if (page.blocks.any { !hasValidNormalizedBox(it.boundingBox) }) return true
 
         val textBlocks = page.blocks.filter { it.type != BlockType.IMAGE }
+        val combinedPageText = textBlocks.joinToString(" ") { block ->
+            block.tableData?.rows?.flatten()?.joinToString(" ")
+                ?: block.rawOcrText.ifBlank { block.originalText.ifBlank { block.text } }
+        }
+        if (OcrTextIntegrity.inspect(combinedPageText).needsReview) return true
+
         val reviewRatio = textBlocks.count {
             it.verificationStatus == VerificationStatus.NEEDS_REVIEW ||
                 it.verificationStatus == VerificationStatus.UNREADABLE
