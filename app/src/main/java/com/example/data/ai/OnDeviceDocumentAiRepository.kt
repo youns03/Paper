@@ -19,6 +19,7 @@ import com.example.domain.model.TableData
 import com.example.domain.model.TextDirection
 import com.example.domain.model.VerificationStatus
 import java.io.File
+import java.io.FileOutputStream
 import kotlin.math.roundToInt
 
 /**
@@ -93,21 +94,34 @@ class OnDeviceDocumentAiRepository(
             regions.forEachIndexed { idx, region ->
                 onRegionProgress(idx + 1, regions.size)
                 val block = when (region.type) {
-                    BlockType.IMAGE -> DocumentBlock(
-                        type = BlockType.IMAGE,
-                        text = "",
-                        originalText = "",
-                        language = if (primaryIsRtl) "ar" else "en",
-                        confidence = 0.85f,
-                        readingOrder = region.readingOrder,
-                        boundingBox = region.box,
-                        style = BlockStyle(direction = region.direction),
-                        imagePath = imagePath,
-                        sourceNote = "on-device-layout",
-                        engineSource = "layout-analyzer",
-                        verificationStatus = VerificationStatus.HIGH_CONFIDENCE,
-                        imageQualityScore = pageQuality.qualityScore
-                    )
+                    BlockType.IMAGE -> {
+                        val regionImagePath = saveRegionImage(bitmap, region, imagePath)
+                        if (regionImagePath == null) {
+                            unreadableRegionBlock(
+                                region = region,
+                                languages = selectedLanguages,
+                                pageQuality = pageQuality,
+                                engineId = "layout-analyzer",
+                                reason = "تعذّر حفظ قصاصة الصورة الأصلية للمنطقة؛ يلزم مراجعة الصفحة."
+                            )
+                        } else {
+                            DocumentBlock(
+                                type = BlockType.IMAGE,
+                                text = "",
+                                originalText = "",
+                                language = if (primaryIsRtl) "ar" else "en",
+                                confidence = 1f,
+                                readingOrder = region.readingOrder,
+                                boundingBox = region.box,
+                                style = BlockStyle(direction = region.direction),
+                                imagePath = regionImagePath,
+                                sourceNote = "on-device:region-image",
+                                engineSource = "layout-analyzer",
+                                verificationStatus = VerificationStatus.HIGH_CONFIDENCE,
+                                imageQualityScore = pageQuality.qualityScore
+                            )
+                        }
+                    }
                     BlockType.TABLE -> processTableRegion(
                         bitmap = bitmap,
                         region = region,
@@ -129,6 +143,37 @@ class OnDeviceDocumentAiRepository(
             }
             check(blocks.isNotEmpty()) {
                 "لم يتم استخراج أي منطقة نصية من الصفحة. لم تُعلَن الصفحة مكتملة حتى لا يُفقد محتواها بصمت؛ تحقق من جودة الصورة ونموذج OCR ثم أعد المحاولة."
+            }
+            val requiresSourceFallback = blocks.any { block ->
+                block.verificationStatus == VerificationStatus.UNREADABLE ||
+                    block.uncertaintyReasons.any { reason ->
+                        reason.contains("تجزئة غير طبيعية") ||
+                            reason.contains("نسبة مرتفعة من الرموز غير النصية")
+                    }
+            }
+            if (requiresSourceFallback) {
+                val reasons = blocks.flatMap { it.uncertaintyReasons }.distinct().take(6)
+                return listOf(
+                    DocumentBlock(
+                        type = BlockType.IMAGE,
+                        text = "",
+                        originalText = "",
+                        language = if (primaryIsRtl) "ar" else "en",
+                        confidence = 0f,
+                        readingOrder = 0,
+                        boundingBox = BoundingBox(0f, 0f, 1f, 1f),
+                        style = BlockStyle(direction = if (primaryIsRtl) TextDirection.RTL else TextDirection.LTR),
+                        imagePath = imagePath,
+                        sourceNote = "on-device:page-fallback",
+                        engineSource = "source-image-preservation",
+                        verificationStatus = VerificationStatus.NEEDS_REVIEW,
+                        uncertaintyReasons = reasons.ifEmpty {
+                            listOf("تعذّر التحقق من جودة النص؛ حُفظت صورة الصفحة الأصلية لتجنب تصدير نص مشوّه.")
+                        },
+                        imageQualityScore = pageQuality.qualityScore,
+                        isVerified = false
+                    )
+                )
             }
             return blocks.mapIndexed { order, b -> b.copy(readingOrder = order) }
         } finally {
@@ -204,7 +249,7 @@ class OnDeviceDocumentAiRepository(
             val finalPost = ArabicTextPostProcessor.process(decision.chosenText, isTableCell = false)
 
             // A blank OCR decision is still a retained, reviewable region; never drop it.
-            if (decision.chosenText.isBlank()) {
+            if (decision.chosenText.isBlank() || decision.status == VerificationStatus.UNREADABLE) {
                 return unreadableRegionBlock(
                     region = region,
                     languages = languages,
@@ -355,6 +400,12 @@ class OnDeviceDocumentAiRepository(
         }
 
         val avgConf = if (cellConfs.isEmpty()) 0f else cellConfs.average().toFloat()
+        val hasAnyCellText = rowsData.flatten().any { it.isNotBlank() }
+        if (!hasAnyCellText || (cellConfs.isNotEmpty() && avgConf < 0.35f)) {
+            // A failed cell-by-cell pass must not be exported as an empty or fabricated table.
+            // Retry the complete region as ordinary text before falling back to the source page.
+            return processTextRegion(bitmap, region, languages, primary, secondary, pageQuality)
+        }
         val flatText = rowsData.joinToString("\n") { it.joinToString(" | ") }
         return DocumentBlock(
             type = BlockType.TABLE,
@@ -379,6 +430,26 @@ class OnDeviceDocumentAiRepository(
             imageQualityScore = pageQuality.qualityScore,
             isVerified = false
         )
+    }
+
+    private fun saveRegionImage(bitmap: Bitmap, region: LayoutRegion, sourcePath: String): String? {
+        val crop = cropNormalized(bitmap, region.box) ?: return null
+        return try {
+            val source = File(sourcePath)
+            val safeRegionId = region.id.replace(Regex("[^A-Za-z0-9_-]"), "_")
+            val output = File(
+                source.parentFile ?: source.absoluteFile.parentFile,
+                "${source.nameWithoutExtension}_${safeRegionId}.png"
+            )
+            FileOutputStream(output).use { stream ->
+                if (!crop.compress(Bitmap.CompressFormat.PNG, 100, stream)) return null
+            }
+            output.absolutePath
+        } catch (_: Exception) {
+            null
+        } finally {
+            crop.recycle()
+        }
     }
 
     private fun hasUsableTableGrid(grid: DetectedTableGrid): Boolean {
