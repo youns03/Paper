@@ -143,7 +143,13 @@ class OnDeviceDocumentAiRepository(
         secondary: OnDeviceOcrEngine?,
         pageQuality: ImageQualityMetrics
     ): DocumentBlock? {
-        val crop = cropNormalized(bitmap, region.box) ?: return null
+        val crop = cropNormalized(bitmap, region.box) ?: return unreadableRegionBlock(
+            region = region,
+            languages = languages,
+            pageQuality = pageQuality,
+            engineId = primary.engineId,
+            reason = "تعذّر قصّ منطقة الصفحة بأبعاد صالحة للتعرّف؛ حُفظ موضعها للمراجعة بدل إسقاطها."
+        )
         var retryCrop: Bitmap? = null
         try {
             val singleLine = region.type == BlockType.HEADER ||
@@ -196,9 +202,15 @@ class OnDeviceDocumentAiRepository(
             )
             val finalPost = ArabicTextPostProcessor.process(decision.chosenText, isTableCell = false)
 
-            // Keep unreadable regions so the user is explicitly alerted instead of silently dropping them!
-            if (decision.chosenText.isBlank() && decision.status != VerificationStatus.UNREADABLE) {
-                return null
+            // A blank OCR decision is still a retained, reviewable region; never drop it.
+            if (decision.chosenText.isBlank()) {
+                return unreadableRegionBlock(
+                    region = region,
+                    languages = languages,
+                    pageQuality = pageQuality,
+                    engineId = decision.engineSource,
+                    reason = (decision.uncertaintyReasons + "لم ينتج OCR نصًا قابلًا للاستخدام لهذه المنطقة؛ يلزم التحقق اليدوي.").distinct().joinToString(" ")
+                )
             }
 
             val fontSize = when (region.type) {
@@ -281,6 +293,9 @@ class OnDeviceDocumentAiRepository(
         val grid = region.tableGrid ?: return processTextRegion(
             bitmap, region, languages, primary, secondary, pageQuality
         )
+        if (!hasUsableTableGrid(grid)) return processTextRegion(
+            bitmap, region, languages, primary, secondary, pageQuality
+        )
         val rowsData = mutableListOf<List<String>>()
         val cellConfs = mutableListOf<Float>()
         val reasons = mutableListOf<String>()
@@ -300,6 +315,8 @@ class OnDeviceDocumentAiRepository(
                 val cellCrop = cropNormalized(bitmap, cellBox, insetPx = 3)
                 if (cellCrop == null) {
                     rowCells += ""
+                    anyNeedsReview = true
+                    reasons += "تعذّر قصّ إحدى خلايا الجدول بأبعاد صالحة؛ تُرك موضعها فارغًا مع طلب المراجعة بدل تجاهله."
                     continue
                 }
                 try {
@@ -361,6 +378,14 @@ class OnDeviceDocumentAiRepository(
             imageQualityScore = pageQuality.qualityScore,
             isVerified = false
         )
+    }
+
+    private fun hasUsableTableGrid(grid: DetectedTableGrid): Boolean {
+        fun validBoundaries(values: List<Float>): Boolean =
+            values.size >= 2 && values.all { it.isFinite() && it in 0f..1f } &&
+                values.zipWithNext().all { (a, b) -> b > a }
+        return grid.rowCount > 0 && grid.colCount > 0 &&
+            validBoundaries(grid.rowBoundaries) && validBoundaries(grid.colBoundaries)
     }
 
     private fun selectEngines(languages: List<String>): Pair<OnDeviceOcrEngine?, OnDeviceOcrEngine?> {
