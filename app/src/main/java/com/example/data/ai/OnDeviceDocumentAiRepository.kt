@@ -79,8 +79,11 @@ class OnDeviceDocumentAiRepository(
         onRegionProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): List<DocumentBlock> {
         val file = File(imagePath)
-        if (!file.isFile || file.length() <= 0L) return emptyList()
-        val bitmap = BitmapFactory.decodeFile(file.absolutePath) ?: return emptyList()
+        require(file.isFile && file.length() > 0L) {
+            "ملف صورة الصفحة غير موجود أو فارغ: $imagePath"
+        }
+        val bitmap = BitmapFactory.decodeFile(file.absolutePath)
+            ?: throw IllegalStateException("تعذّر فك صورة الصفحة؛ قد يكون الملف تالفًا أو بصيغة غير مدعومة.")
 
         try {
             val primaryIsRtl = selectedLanguages.isEmpty() ||
@@ -89,7 +92,9 @@ class OnDeviceDocumentAiRepository(
             val regions = PageLayoutAnalyzer.analyze(bitmap, primaryIsRtl = primaryIsRtl)
 
             val (primaryEngine, secondaryEngine) = selectEngines(selectedLanguages)
-            if (primaryEngine == null) return emptyList()
+            check(primaryEngine != null) {
+                missingModelsExplanation(selectedLanguages)
+            }
 
             val blocks = mutableListOf<DocumentBlock>()
             regions.forEachIndexed { idx, region ->
@@ -128,6 +133,9 @@ class OnDeviceDocumentAiRepository(
                     )
                 }
                 if (block != null) blocks += block
+            }
+            check(blocks.isNotEmpty()) {
+                "لم يتم استخراج أي منطقة نصية من الصفحة. لم تُعلَن الصفحة مكتملة حتى لا يُفقد محتواها بصمت؛ تحقق من جودة الصورة ونموذج OCR ثم أعد المحاولة."
             }
             return blocks.mapIndexed { order, b -> b.copy(readingOrder = order) }
         } finally {
