@@ -90,6 +90,19 @@ class DocumentExportGuardTest {
     }
 
     @Test
+    fun routesPageToFallbackWhenMostRegionsRequireReview() {
+        val page = DocumentPage(
+            blocks = listOf(
+                DocumentBlock(text = "النص الأول", verificationStatus = VerificationStatus.NEEDS_REVIEW),
+                DocumentBlock(text = "النص الثاني", verificationStatus = VerificationStatus.NEEDS_REVIEW),
+                DocumentBlock(text = "النص الثالث", verificationStatus = VerificationStatus.HIGH_CONFIDENCE)
+            )
+        )
+
+        assertTrue(DocumentExportGuard.requiresOriginalPageFallback(page))
+    }
+
+    @Test
     fun keepsValidArabicTextPageEditable() {
         val page = DocumentPage(
             blocks = listOf(
