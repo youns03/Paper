@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.data.ocr.hasCompleteTesseractLanguageCoverage
+import com.example.data.ocr.normalizeTesseractLanguageCodes
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
