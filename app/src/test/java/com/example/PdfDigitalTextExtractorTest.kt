@@ -25,12 +25,12 @@ class PdfDigitalTextExtractorTest {
     }
 
     @Test
-    fun shortPageNumberAloneIsNotAUsableTextLayer() {
-        assertFalse(
-            PdfDigitalTextExtractor.hasUsableText(
-                listOf(DocumentBlock(text = "12", originalText = "12"))
-            )
-        )
+    fun shortDigitalTextLayersAreAcceptedWithoutAcceptingSingleGlyphNoise() {
+        assertFalse(PdfDigitalTextExtractor.hasUsableText(listOf(DocumentBlock(text = "1", originalText = "1"))))
+        assertFalse(PdfDigitalTextExtractor.hasUsableText(listOf(DocumentBlock(text = "---", originalText = "---"))))
+        assertTrue(PdfDigitalTextExtractor.hasUsableText(listOf(DocumentBlock(text = "12", originalText = "12"))))
+        assertTrue(PdfDigitalTextExtractor.hasUsableText(listOf(DocumentBlock(text = "١٢", originalText = "١٢"))))
+        assertTrue(PdfDigitalTextExtractor.hasUsableText(listOf(DocumentBlock(text = "نعم", originalText = "نعم"))))
     }
 
     @Test
