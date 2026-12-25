@@ -240,7 +240,11 @@ object DocumentExporter {
                         if ((settings.includeImages || block.sourceNote == "on-device:page-fallback") &&
                             !imagePath.isNullOrBlank() && File(imagePath).isFile) {
                             val bitmap = BitmapFactory.decodeFile(imagePath)
-                            if (bitmap != null) {
+                                ?: throw IllegalStateException(
+                                    "تعذّر فك صورة الصفحة ${page.pageIndex + 1} أثناء تصدير PDF؛ " +
+                                        "أُوقف التصدير لمنع إنشاء صفحة فارغة أو فقدان محتوى."
+                                )
+                            try {
                                 val scale = minOf(
                                     box.width() / bitmap.width.coerceAtLeast(1),
                                     box.height() / bitmap.height.coerceAtLeast(1)
@@ -257,6 +261,7 @@ object DocumentExporter {
                                     bitmap, null, destination,
                                     Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
                                 )
+                            } finally {
                                 bitmap.recycle()
                             }
                         }
