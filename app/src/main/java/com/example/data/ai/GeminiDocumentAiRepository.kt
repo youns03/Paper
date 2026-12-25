@@ -16,7 +16,10 @@ import com.example.domain.model.RewriteResult
 import com.example.domain.model.TableData
 import com.example.domain.model.TextDirection
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -59,7 +62,9 @@ class GeminiDocumentAiRepository(
     private val onEvictConnections: () -> Unit = GeminiHttpClient::evictIdleConnections,
     private val retryDelayFn: suspend (Long) -> Unit = { delay(it) },
     private val batchDelayFn: suspend (Long) -> Unit = { delay(it) },
-    private val imageEncoder: (DocumentPage) -> String = ::encodePageImageBase64
+    private val imageEncoder: (DocumentPage) -> String = ::encodePageImageBase64,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val quotaProfileOverride: GeminiQuotaProfile? = null
 ) : DocumentAiRepository {
 
     companion object {
@@ -73,17 +78,35 @@ class GeminiDocumentAiRepository(
         const val DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
         const val FREE_TIER_BATCH_DELAY_MS = 4_500L
         private const val API_REVISION = "2026-05-20"
-        private const val BATCH_SIZE = 2
         private const val MAX_ATTEMPTS = 3
-        private const val MAX_IMAGE_EDGE = 2400
+        private const val MAX_IMAGE_EDGE = 2200
+        private const val DIRECT_JPEG_MAX_BYTES = 2_621_440L // 2.5 MiB
 
+        /**
+         * Fast-path Base64 encoder: when the page file is already a JPEG within
+         * [MAX_IMAGE_EDGE] and [DIRECT_JPEG_MAX_BYTES], stream bytes directly to Base64
+         * with zero Bitmap decode, resize, or re-compression overhead. Legacy `.png`
+         * and oversized images fall back cleanly to resize + JPEG Q88 encoding.
+         */
         private fun encodePageImageBase64(page: DocumentPage): String {
             val path = sequenceOf(page.enhancedImagePath, page.originalImagePath)
                 .filterNotNull()
                 .firstOrNull { it.isNotBlank() && File(it).isFile }
                 ?: throw IOException("صورة الصفحة ${page.pageIndex + 1} غير موجودة على الجهاز.")
+            val file = File(path)
+            val ext = file.extension.lowercase()
+            if ((ext == "jpg" || ext == "jpeg") && file.length() in 1L..DIRECT_JPEG_MAX_BYTES) {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(path, bounds)
+                if (bounds.outWidth > 0 && bounds.outHeight > 0 &&
+                    maxOf(bounds.outWidth, bounds.outHeight) <= MAX_IMAGE_EDGE
+                ) {
+                    return Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
+                }
+            }
+
             val bitmap = BitmapFactory.decodeFile(path)
-                ?: throw IOException("تعذّر فتح صورة الصفحة: ${File(path).name}")
+                ?: throw IOException("تعذّر فتح صورة الصفحة: ${file.name}")
             val resized: Bitmap = if (maxOf(bitmap.width, bitmap.height) > MAX_IMAGE_EDGE) {
                 val scale = MAX_IMAGE_EDGE.toFloat() / maxOf(bitmap.width, bitmap.height)
                 val scaled = Bitmap.createScaledBitmap(
@@ -99,7 +122,7 @@ class GeminiDocumentAiRepository(
             }
             return try {
                 val stream = ByteArrayOutputStream()
-                if (!resized.compress(Bitmap.CompressFormat.JPEG, 91, stream)) {
+                if (!resized.compress(Bitmap.CompressFormat.JPEG, 88, stream)) {
                     throw IOException("تعذّر ضغط صورة الصفحة.")
                 }
                 Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
@@ -189,16 +212,17 @@ class GeminiDocumentAiRepository(
 
     /**
      * Processes ONLY pages where `ocrCompleted == false`.
-     * Every completed page is checkpointed via [onPageCompleted] immediately before the next batch.
-     * Failures on a batch/page invoke [onPageFailed] so retry-needed pages are tracked accurately
-     * without ever overwriting or losing previously completed pages.
+     * Uses an adaptive start-to-start quota scheduler, overlaps local Base64 encoding of
+     * the next batch while the current request runs, checkpoints every completed page
+     * immediately, and emits live [GeminiOcrMetrics] telemetry.
      */
     suspend fun analyzeDocument(
         pages: List<DocumentPage>,
         selectedLanguages: List<String>,
         onPageCompleted: suspend (DocumentPage, Int, Int) -> Unit,
-        onPageFailed: suspend (Int, String) -> Unit = { _, _ -> }
-    ): List<DocumentPage> {
+        onPageFailed: suspend (Int, String) -> Unit = { _, _ -> },
+        onMetricsUpdated: (GeminiOcrMetrics) -> Unit = {}
+    ): List<DocumentPage> = coroutineScope {
         val key = apiKeyProvider().trim()
         if (key.isBlank()) {
             throw GeminiClassifiedException(
@@ -211,99 +235,251 @@ class GeminiDocumentAiRepository(
             )
         }
         val result = pages.toMutableList()
-        val pending = pages.filterNot { it.ocrCompleted }
+        val pendingQueue = ArrayDeque(pages.filterNot { it.ocrCompleted })
         var completed = pages.count { it.ocrCompleted }
-        if (pending.isEmpty()) return result
+        if (pendingQueue.isEmpty()) return@coroutineScope result
 
         val model = activeModel()
         val freeTierMode = freeTierModeProvider()
+        val profile = quotaProfileOverride ?: GeminiQuotaProfile.forModel(model, freeTierMode)
+        val scheduler = AdaptiveBatchController(
+            profile = profile,
+            clockMs = clockMs,
+            delayFn = batchDelayFn
+        )
 
-        // Non-generative model catalog check (now routed through the unified retry/DNS/offline layer)
-        // so Free Tier daily quota (RPD) is reserved strictly for real document pages.
-        verifyModelAvailable(key, model)
+        var encodeMs = 0L
+        var geminiWaitMs = 0L
+        var apiRequestsUsed = 0
+        var retryCount = 0
+        var geminiPagesCompleted = 0
 
-        val batches = pending.chunked(BATCH_SIZE)
-        for ((batchIndex, batch) in batches.withIndex()) {
-            if (batchIndex > 0 && freeTierMode) {
-                batchDelayFn(FREE_TIER_BATCH_DELAY_MS)
+        fun emitMetrics() {
+            onMetricsUpdated(
+                GeminiOcrMetrics(
+                    modelId = model,
+                    isFreeTierPacing = freeTierMode,
+                    activeBatchSize = scheduler.activeBatchSize,
+                    imageEncodeMs = encodeMs,
+                    geminiWaitMs = geminiWaitMs,
+                    pacingWaitMs = scheduler.totalPacingWaitMs,
+                    apiRequestsUsed = apiRequestsUsed,
+                    retryCount = retryCount,
+                    rateLimit429Count = scheduler.rateLimit429Count,
+                    fallbackSplitCount = scheduler.fallbackSplitCount,
+                    geminiPagesCompleted = geminiPagesCompleted
+                )
+            )
+        }
+
+        val retryTracker: (ClassifiedGeminiError, Long) -> Unit = { err, waitMs ->
+            retryCount++
+            if (err.state == GeminiConnectionState.RATE_LIMITED) {
+                scheduler.onRateLimit429(waitMs)
+            } else {
+                scheduler.onTransientError()
             }
+            emitMetrics()
+        }
 
-            val parsed: Map<Int, List<DocumentBlock>> = try {
-                requestBatch(key, model, batch, selectedLanguages)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (batchError: Exception) {
-                val classified = GeminiNetworkPolicy.classifyThrowable(batchError, key)
-                if (batch.size == 1 || !isRecoverableBatchParseError(batchError)) {
-                    batch.forEach { onPageFailed(it.pageIndex, classified.userMessageAr) }
-                    throw GeminiClassifiedException(classified, batchError)
+        // Non-generative model catalog check (routed through the unified retry/DNS/offline layer)
+        // so Free Tier daily quota (RPD) is reserved strictly for real document pages.
+        verifyModelAvailable(key, model, retryTracker)
+        apiRequestsUsed++
+        emitMetrics()
+
+        // Local encoding cache for the prefetched next batch so batch N+1 encodes on IO
+        // while batch N waits on Gemini inference or pacing.
+        val encodedCache = mutableMapOf<Int, String>()
+        var prefetchJob: Deferred<Map<Int, Pair<String, Long>>>? = null
+
+        fun schedulePrefetch(nextBatchSize: Int) {
+            if (pendingQueue.isEmpty()) return
+            val nextSlice = pendingQueue.take(nextBatchSize)
+            if (nextSlice.isEmpty()) return
+            prefetchJob = async(Dispatchers.IO) {
+                val map = HashMap<Int, Pair<String, Long>>(nextSlice.size)
+                for (page in nextSlice) {
+                    val t0 = clockMs()
+                    val encoded = imageEncoder(page)
+                    map[page.pageIndex] = encoded to (clockMs() - t0).coerceAtLeast(0L)
                 }
-                // Partial parse error: retry each page individually so one difficult page
-                // never blocks or discards the other completed page.
-                val recovered = linkedMapOf<Int, List<DocumentBlock>>()
-                for (single in batch) {
-                    if (freeTierMode) batchDelayFn(FREE_TIER_BATCH_DELAY_MS)
+                map
+            }
+        }
+
+        suspend fun encodeBatchWithCache(batch: List<DocumentPage>): Map<Int, String> {
+            val out = LinkedHashMap<Int, String>(batch.size)
+            val missing = mutableListOf<DocumentPage>()
+            for (page in batch) {
+                val cached = encodedCache.remove(page.pageIndex)
+                if (cached != null) out[page.pageIndex] = cached else missing += page
+            }
+            if (missing.isNotEmpty()) {
+                for (page in missing) {
+                    val t0 = clockMs()
+                    out[page.pageIndex] = withContext(Dispatchers.IO) { imageEncoder(page) }
+                    encodeMs += (clockMs() - t0).coerceAtLeast(0L)
+                }
+            }
+            return out
+        }
+
+        suspend fun executeSingleRequest(
+            single: DocumentPage,
+            cachedEncoded: String?
+        ): Map<Int, List<DocumentBlock>> {
+            val encoded = cachedEncoded ?: run {
+                val t0 = clockMs()
+                val value = withContext(Dispatchers.IO) { imageEncoder(single) }
+                encodeMs += (clockMs() - t0).coerceAtLeast(0L)
+                value
+            }
+            scheduler.awaitNextSlot()
+            val tReq = clockMs()
+            return try {
+                apiRequestsUsed++
+                val parsed = requestBatchEncoded(
+                    key = key,
+                    model = model,
+                    batch = listOf(single),
+                    encodedImages = mapOf(single.pageIndex to encoded),
+                    selectedLanguages = selectedLanguages,
+                    onRetryAttempt = retryTracker
+                )
+                geminiWaitMs += (clockMs() - tReq).coerceAtLeast(0L)
+                scheduler.onSuccess()
+                parsed
+            } catch (e: Exception) {
+                geminiWaitMs += (clockMs() - tReq).coerceAtLeast(0L)
+                throw e
+            }
+        }
+
+        try {
+            while (pendingQueue.isNotEmpty()) {
+                val targetSize = scheduler.activeBatchSize.coerceAtLeast(1)
+                val batch = List(minOf(targetSize, pendingQueue.size)) { pendingQueue.removeFirst() }
+
+                // Collect any prefetched images that overlap with the current batch.
+                prefetchJob?.let { job ->
+                    runCatching { job.await() }.getOrNull()?.forEach { (idx, pair) ->
+                        encodedCache[idx] = pair.first
+                        encodeMs += pair.second
+                    }
+                    prefetchJob = null
+                }
+
+                val batchEncoded = encodeBatchWithCache(batch)
+                // Start prefetching the next batch locally while this batch waits on Gemini/pacing.
+                schedulePrefetch(scheduler.activeBatchSize)
+
+                val parsed: Map<Int, List<DocumentBlock>> = try {
+                    scheduler.awaitNextSlot()
+                    val tReq = clockMs()
+                    val res = try {
+                        apiRequestsUsed++
+                        requestBatchEncoded(
+                            key = key,
+                            model = model,
+                            batch = batch,
+                            encodedImages = batchEncoded,
+                            selectedLanguages = selectedLanguages,
+                            onRetryAttempt = retryTracker
+                        )
+                    } finally {
+                        geminiWaitMs += (clockMs() - tReq).coerceAtLeast(0L)
+                    }
+                    scheduler.onSuccess()
+                    res
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (batchError: Exception) {
+                    val classified = GeminiNetworkPolicy.classifyThrowable(batchError, key)
+                    if (batch.size == 1 || !isRecoverableBatchParseError(batchError)) {
+                        batch.forEach { onPageFailed(it.pageIndex, classified.userMessageAr) }
+                        emitMetrics()
+                        throw GeminiClassifiedException(classified, batchError)
+                    }
+                    // Recoverable parse/partial failure: lower active batch size so upcoming
+                    // batches stop triggering repeated wasted fallback splits.
+                    scheduler.onParseFailure(didSplitFallback = true)
+                    val recovered = linkedMapOf<Int, List<DocumentBlock>>()
+                    for (single in batch) {
+                        try {
+                            val singleParsed = executeSingleRequest(single, batchEncoded[single.pageIndex])
+                            val blocks = singleParsed[single.pageIndex]
+                                ?: throw IOException("لم يُرجع Gemini نتيجة صالحة للصفحة ${single.pageIndex + 1}. الصفحات السابقة محفوظة.")
+                            recovered[single.pageIndex] = blocks
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (singleError: Exception) {
+                            val singleClassified = GeminiNetworkPolicy.classifyThrowable(singleError, key)
+                            onPageFailed(single.pageIndex, singleClassified.userMessageAr)
+                            emitMetrics()
+                            throw GeminiClassifiedException(singleClassified, singleError)
+                        }
+                    }
+                    recovered
+                }
+
+                // Checkpoint every returned page immediately before handling any missing pages.
+                val missing = mutableListOf<DocumentPage>()
+                for (source in batch) {
+                    if (parsed.containsKey(source.pageIndex)) {
+                        val blocks = parsed[source.pageIndex].orEmpty()
+                        val updated = source.copy(
+                            blocks = blocks,
+                            averageConfidence = if (blocks.isEmpty()) 0f else blocks.map { it.confidence }.average().toFloat(),
+                            ocrCompleted = true,
+                            ocrError = null
+                        )
+                        val index = result.indexOfFirst { it.pageIndex == updated.pageIndex }
+                        if (index >= 0) result[index] = updated
+                        completed++
+                        geminiPagesCompleted++
+                        emitMetrics()
+                        onPageCompleted(updated, completed, pages.size)
+                    } else {
+                        missing += source
+                    }
+                }
+                if (missing.isNotEmpty()) {
+                    scheduler.onParseFailure(didSplitFallback = true)
+                }
+                for (single in missing) {
                     try {
-                        val singleParsed = requestBatch(key, model, listOf(single), selectedLanguages)
+                        val singleParsed = executeSingleRequest(single, batchEncoded[single.pageIndex])
                         val blocks = singleParsed[single.pageIndex]
                             ?: throw IOException("لم يُرجع Gemini نتيجة صالحة للصفحة ${single.pageIndex + 1}. الصفحات السابقة محفوظة.")
-                        recovered[single.pageIndex] = blocks
+                        val updated = single.copy(
+                            blocks = blocks,
+                            averageConfidence = if (blocks.isEmpty()) 0f else blocks.map { it.confidence }.average().toFloat(),
+                            ocrCompleted = true,
+                            ocrError = null
+                        )
+                        val index = result.indexOfFirst { it.pageIndex == updated.pageIndex }
+                        if (index >= 0) result[index] = updated
+                        completed++
+                        geminiPagesCompleted++
+                        emitMetrics()
+                        onPageCompleted(updated, completed, pages.size)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (singleError: Exception) {
                         val singleClassified = GeminiNetworkPolicy.classifyThrowable(singleError, key)
                         onPageFailed(single.pageIndex, singleClassified.userMessageAr)
+                        emitMetrics()
                         throw GeminiClassifiedException(singleClassified, singleError)
                     }
                 }
-                recovered
+                emitMetrics()
             }
-
-            // Checkpoint every page returned by Gemini immediately before handling missing pages.
-            val missing = mutableListOf<DocumentPage>()
-            for (source in batch) {
-                if (parsed.containsKey(source.pageIndex)) {
-                    val blocks = parsed[source.pageIndex].orEmpty()
-                    val updated = source.copy(
-                        blocks = blocks,
-                        averageConfidence = if (blocks.isEmpty()) 0f else blocks.map { it.confidence }.average().toFloat(),
-                        ocrCompleted = true,
-                        ocrError = null
-                    )
-                    val index = result.indexOfFirst { it.pageIndex == updated.pageIndex }
-                    if (index >= 0) result[index] = updated
-                    completed++
-                    onPageCompleted(updated, completed, pages.size)
-                } else {
-                    missing += source
-                }
-            }
-            for (single in missing) {
-                if (freeTierMode) batchDelayFn(FREE_TIER_BATCH_DELAY_MS)
-                try {
-                    val singleParsed = requestBatch(key, model, listOf(single), selectedLanguages)
-                    val blocks = singleParsed[single.pageIndex]
-                        ?: throw IOException("لم يُرجع Gemini نتيجة صالحة للصفحة ${single.pageIndex + 1}. الصفحات السابقة محفوظة.")
-                    val updated = single.copy(
-                        blocks = blocks,
-                        averageConfidence = if (blocks.isEmpty()) 0f else blocks.map { it.confidence }.average().toFloat(),
-                        ocrCompleted = true,
-                        ocrError = null
-                    )
-                    val index = result.indexOfFirst { it.pageIndex == updated.pageIndex }
-                    if (index >= 0) result[index] = updated
-                    completed++
-                    onPageCompleted(updated, completed, pages.size)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (singleError: Exception) {
-                    val singleClassified = GeminiNetworkPolicy.classifyThrowable(singleError, key)
-                    onPageFailed(single.pageIndex, singleClassified.userMessageAr)
-                    throw GeminiClassifiedException(singleClassified, singleError)
-                }
-            }
+        } finally {
+            prefetchJob?.cancel()
+            encodedCache.clear()
         }
-        return result
+        result
     }
 
     private fun isRecoverableBatchParseError(error: Exception): Boolean {
@@ -315,21 +491,23 @@ class GeminiDocumentAiRepository(
             msg.contains("فارغة", ignoreCase = true)
     }
 
-    private suspend fun requestBatch(
+    private suspend fun requestBatchEncoded(
         key: String,
         model: String,
         batch: List<DocumentPage>,
-        selectedLanguages: List<String>
+        encodedImages: Map<Int, String>,
+        selectedLanguages: List<String>,
+        onRetryAttempt: (ClassifiedGeminiError, Long) -> Unit = { _, _ -> }
     ): Map<Int, List<DocumentBlock>> {
         val input = JSONArray().put(
             JSONObject().put("type", "text").put("text", ocrPrompt(batch, selectedLanguages))
         )
         batch.forEach { page ->
-            val encoded = imageEncoder(page)
+            val encoded = encodedImages[page.pageIndex] ?: imageEncoder(page)
             input.put(JSONObject().put("type", "text").put("text", "The next image is page_index=${page.pageIndex}."))
             input.put(JSONObject().put("type", "image").put("data", encoded).put("mime_type", "image/jpeg"))
         }
-        return parsePages(post(key, input, responseFormat(), model), model)
+        return parsePages(post(key, input, responseFormat(), model, onRetryAttempt), model)
     }
 
     override suspend fun extractStructuredBlocks(
@@ -519,8 +697,12 @@ class GeminiDocumentAiRepository(
     /**
      * Non-generative availability check routed through the unified retry/DNS/offline layer.
      */
-    private suspend fun verifyModelAvailable(key: String, model: String) {
-        val models = fetchAvailableModels(key)
+    private suspend fun verifyModelAvailable(
+        key: String,
+        model: String,
+        onRetryAttempt: (ClassifiedGeminiError, Long) -> Unit = { _, _ -> }
+    ) {
+        val models = fetchAvailableModels(key, onRetryAttempt)
         if (model !in models) {
             throw GeminiClassifiedException(
                 ClassifiedGeminiError(
@@ -548,7 +730,10 @@ class GeminiDocumentAiRepository(
         }
     }
 
-    private suspend fun fetchAvailableModels(key: String): Set<String> {
+    private suspend fun fetchAvailableModels(
+        key: String,
+        onRetryAttempt: (ClassifiedGeminiError, Long) -> Unit = { _, _ -> }
+    ): Set<String> {
         val request = Request.Builder()
             .url(modelsUrl())
             .header("x-goog-api-key", key)
@@ -556,7 +741,7 @@ class GeminiDocumentAiRepository(
             .get()
             .build()
 
-        val raw = executeJsonRequest(request, key)
+        val raw = executeJsonRequest(request, key, onRetryAttempt)
         val models = JSONObject(raw).optJSONArray("models")
             ?: throw IOException("لم تُرجع Gemini قائمة النماذج المتاحة.")
         return buildSet {
@@ -571,7 +756,8 @@ class GeminiDocumentAiRepository(
         key: String,
         input: JSONArray,
         format: JSONObject? = null,
-        model: String = activeModel()
+        model: String = activeModel(),
+        onRetryAttempt: (ClassifiedGeminiError, Long) -> Unit = { _, _ -> }
     ): String {
         val body = JSONObject()
             .put("model", model)
@@ -586,7 +772,7 @@ class GeminiDocumentAiRepository(
             .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        val raw = executeJsonRequest(request, key)
+        val raw = executeJsonRequest(request, key, onRetryAttempt)
         val root = JSONObject(raw)
         val answer = root.optString("output_text").takeIf { it.isNotBlank() } ?: extractOutput(root)
         if (answer.isBlank()) throw IOException("أعاد Gemini استجابة فارغة.")
@@ -599,14 +785,19 @@ class GeminiDocumentAiRepository(
      * applies DNS/DoH + pool eviction + Exponential Backoff with Jitter, respects
      * Retry-After / JSON retryDelay, and redacts any API keys from errors.
      */
-    private suspend fun executeJsonRequest(request: Request, activeKey: String): String =
+    private suspend fun executeJsonRequest(
+        request: Request,
+        activeKey: String,
+        onRetryAttempt: (ClassifiedGeminiError, Long) -> Unit = { _, _ -> }
+    ): String =
         requestMutex.withLock {
             GeminiNetworkPolicy.executeWithRetry(
                 maxAttempts = MAX_ATTEMPTS,
                 activeKey = activeKey,
                 isNetworkAvailable = isNetworkAvailable,
                 onEvictConnections = onEvictConnections,
-                delayFn = retryDelayFn
+                delayFn = retryDelayFn,
+                onRetryAttempt = onRetryAttempt
             ) {
                 withContext(Dispatchers.IO) {
                     httpClient.newCall(request).execute().use { response ->

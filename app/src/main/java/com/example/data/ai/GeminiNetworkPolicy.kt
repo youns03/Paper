@@ -256,6 +256,7 @@ internal object GeminiNetworkPolicy {
         isNetworkAvailable: () -> Boolean = { true },
         onEvictConnections: () -> Unit = {},
         delayFn: suspend (Long) -> Unit = { delay(it) },
+        onRetryAttempt: (ClassifiedGeminiError, Long) -> Unit = { _, _ -> },
         block: suspend (attempt: Int) -> T
     ): T {
         var lastError: GeminiClassifiedException? = null
@@ -299,6 +300,7 @@ internal object GeminiNetworkPolicy {
                 }
                 val waitMs = serverRetryDelayMs?.coerceIn(500L, 65_000L)
                     ?: computeBackoffMs(attempt, baseDelayMs, maxDelayMs)
+                onRetryAttempt(classified, waitMs)
                 delayFn(waitMs)
             }
         }

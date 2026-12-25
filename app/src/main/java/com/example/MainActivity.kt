@@ -1,12 +1,16 @@
 package com.example
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -69,18 +73,46 @@ import com.example.ui.theme.WaraqTheme
 import java.io.File
 import java.io.FileInputStream
 
+import com.example.data.worker.DocumentProcessingWorker
+import kotlinx.coroutines.flow.MutableStateFlow
+
 class MainActivity : ComponentActivity() {
+    private val pendingOpenProjectId = MutableStateFlow<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleNotificationIntent(intent)
         enableEdgeToEdge()
         setContent {
-            WaraqStudioApp()
+            val openId by pendingOpenProjectId.collectAsStateWithLifecycle()
+            WaraqStudioApp(
+                pendingOpenProjectId = openId,
+                onConsumedOpenProjectId = { pendingOpenProjectId.value = null }
+            )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNotificationIntent(intent)
+    }
+
+    private fun handleNotificationIntent(intent: Intent?) {
+        val projectId = intent?.getStringExtra(DocumentProcessingWorker.EXTRA_OPEN_PROJECT_ID)
+        if (!projectId.isNullOrBlank()) {
+            pendingOpenProjectId.value = projectId
+            intent.removeExtra(DocumentProcessingWorker.EXTRA_OPEN_PROJECT_ID)
         }
     }
 }
 
 @Composable
-private fun WaraqStudioApp(vm: WaraqViewModel = viewModel()) {
+private fun WaraqStudioApp(
+    pendingOpenProjectId: String? = null,
+    onConsumedOpenProjectId: () -> Unit = {},
+    vm: WaraqViewModel = viewModel()
+) {
     val context = LocalContext.current
     val prefs by vm.userPrefs.collectAsStateWithLifecycle()
     val projects by vm.projects.collectAsStateWithLifecycle()
@@ -115,10 +147,37 @@ private fun WaraqStudioApp(vm: WaraqViewModel = viewModel()) {
     var fileToSave by remember { mutableStateOf<ExportResult?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
 
+    LaunchedEffect(pendingOpenProjectId) {
+        pendingOpenProjectId?.let { id ->
+            vm.openProjectFromNotification(id)
+            onConsumedOpenProjectId()
+        }
+    }
+
     LaunchedEffect(bannerMessage) {
         bannerMessage?.let {
             snackbarHostState.showSnackbar(it)
             vm.clearBanner()
+        }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        // Processing continues safely in the background regardless of whether notifications are allowed.
+        vm.startPipeline()
+    }
+
+    val startPipelineWithNotificationPermission: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            vm.startPipeline()
         }
     }
 
@@ -181,7 +240,7 @@ private fun WaraqStudioApp(vm: WaraqViewModel = viewModel()) {
                                 pending = pending,
                                 isLiveAiConnected = vm.isLiveAiConnected,
                                 onUpdate = vm::updatePendingImport,
-                                onStart = vm::startPipeline,
+                                onStart = startPipelineWithNotificationPermission,
                                 onBack = { vm.navigateBack() }
                             )
                         }

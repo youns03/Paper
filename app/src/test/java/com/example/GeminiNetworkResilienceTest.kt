@@ -92,8 +92,8 @@ class GeminiNetworkResilienceTest {
 
         assertEquals(0, calls)
         assertEquals(1, evictions)
-        assertEquals(GeminiConnectionState.OFFLINE, thrown?.classified?.state)
-        assertTrue(thrown?.classified?.shouldPauseForNetwork == true)
+        assertEquals(GeminiConnectionState.OFFLINE, thrown!!.classified.state)
+        assertTrue(thrown.classified.shouldPauseForNetwork)
     }
 
     @Test
@@ -117,7 +117,7 @@ class GeminiNetworkResilienceTest {
             failedOffline = ex
         }
         assertEquals(1, calls)
-        assertEquals(GeminiConnectionState.OFFLINE, failedOffline?.classified?.state)
+        assertEquals(GeminiConnectionState.OFFLINE, failedOffline!!.classified.state)
         assertTrue(delays.isEmpty())
 
         // Network reconnects -> resumes cleanly.
@@ -201,8 +201,8 @@ class GeminiNetworkResilienceTest {
                 caught = ex
             }
             assertEquals(1, calls)
-            assertEquals(GeminiConnectionState.AUTH_OR_CONFIG_ERROR, caught?.classified?.state)
-            assertFalse(caught?.classified?.retryable ?: true)
+            assertEquals(GeminiConnectionState.AUTH_OR_CONFIG_ERROR, caught!!.classified.state)
+            assertFalse(caught.classified.retryable)
         }
     }
 

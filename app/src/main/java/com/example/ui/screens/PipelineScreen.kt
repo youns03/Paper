@@ -347,6 +347,77 @@ fun PipelineScreen(
                     }
                 }
 
+                document.metrics?.let { metrics ->
+                    if (metrics.imageRenderMs > 0L || metrics.imageEnhanceMs > 0L ||
+                        metrics.apiRequestsUsed > 0 || metrics.localPagesCount > 0
+                    ) {
+                        item {
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("pipeline_metrics_card"),
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "مقاييس الأداء الفعلية",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    val totalSec = (metrics.totalDurationMs.takeIf { it > 0L }
+                                        ?: document.stages.sumOf { it.durationMs }) / 1000.0
+                                    Text(
+                                        text = "الزمن الكلي: ${"%.1f".format(totalSec)} ث • " +
+                                            "النموذج: ${metrics.modelId.ifBlank { "محلي" }}" +
+                                            if (metrics.activeBatchSize > 0) " • الدفعة: ${metrics.activeBatchSize}" else "",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    FlowRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = "عرض الصفحات: ${formatMetricMs(metrics.imageRenderMs)}",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                        Text(
+                                            text = "تحسين الصور: ${formatMetricMs(metrics.imageEnhanceMs)}",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                        Text(
+                                            text = "ترميز الصور: ${formatMetricMs(metrics.imageEncodeMs)}",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                        Text(
+                                            text = "انتظار Gemini: ${formatMetricMs(metrics.geminiWaitMs)}",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                        Text(
+                                            text = "تهدئة الحصة: ${formatMetricMs(metrics.pacingWaitMs)}",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                    Text(
+                                        text = "الطلبات: ${metrics.apiRequestsUsed} • " +
+                                            "إعادة المحاولة: ${metrics.retryCount} • " +
+                                            "حد 429: ${metrics.rateLimit429Count} • " +
+                                            "تقسيم الدفعات: ${metrics.fallbackSplitCount} • " +
+                                            "محلي: ${metrics.localPagesCount} / Gemini: ${metrics.geminiPagesCount}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (firstPage?.originalImagePath != null && firstPage.enhancedImagePath != null) {
                     item {
                         Text(
@@ -403,3 +474,10 @@ fun PipelineScreen(
         }
     }
 }
+
+private fun formatMetricMs(ms: Long): String = when {
+    ms <= 0L -> "0 ث"
+    ms < 1_000L -> "${ms}ms"
+    else -> "${"%.1f".format(ms / 1000.0)} ث"
+}
+

@@ -26,6 +26,7 @@ import com.example.domain.model.ProcessingStageState
 import com.example.domain.model.ProjectDocument
 import com.example.domain.model.ProjectSummary
 import com.example.domain.model.PageType
+import com.example.domain.model.PipelineMetrics
 import com.example.domain.model.ReconstructionMode
 import com.example.domain.model.RewriteRequest
 import com.example.domain.model.RewriteResult
@@ -444,14 +445,21 @@ class ProjectRepository(
                     "تحليل الصفحة $current من $total — استخراج محلي: $locallyExtracted"
                 )
             }
-            doc = doc.copy(pages = pages)
+            val renderMs = System.currentTimeMillis() - t0
+            doc = doc.copy(
+                pages = pages,
+                metrics = (doc.metrics ?: PipelineMetrics()).copy(
+                    imageRenderMs = renderMs,
+                    localPagesCount = pages.count { it.ocrCompleted }
+                )
+            )
             val localPageCount = pages.count { it.ocrCompleted }
             updateStage(
                 StageId.ANALYZE_PAGES,
                 StageStatus.COMPLETED,
                 1f,
                 "تم تحليل ${pages.size} صفحة؛ اكتمل محليًا النص الرقمي والصفحات الفارغة في $localPageCount صفحة",
-                System.currentTimeMillis() - t0
+                renderMs
             )
             saveDocument(doc, status = "PROCESSING")
         }
@@ -462,18 +470,25 @@ class ProjectRepository(
             updateStage(StageId.ENHANCE_IMAGES, StageStatus.RUNNING, 0.1f, "تحسين التباين وإزالة الظلال وتوضيح الحروف...")
             val enhancedPages = doc.pages.mapIndexed { idx, page ->
                 val srcPath = page.originalImagePath
-                // Digital-text pages already have searchable PDF text. Avoid
-                // decoding/enhancing 200 unnecessary page bitmaps on long PDFs.
+                val existingEnhanced = page.enhancedImagePath
+                val alreadyEnhanced = !existingEnhanced.isNullOrBlank() &&
+                    existingEnhanced != srcPath &&
+                    File(existingEnhanced).isFile &&
+                    File(existingEnhanced).length() > 0L
+
+                // Digital-text pages already have searchable PDF text, and resumed runs reuse
+                // already-enhanced image files without decoding/enhancing them again.
                 if (page.pageType != PageType.DIGITAL_TEXT &&
+                    !alreadyEnhanced &&
                     !srcPath.isNullOrBlank() &&
                     File(srcPath).exists()
                 ) {
                     val bmp = BitmapFactory.decodeFile(srcPath)
                     if (bmp != null) {
                         val enhanced = ImageEnhancer.enhance(bmp, doc.enhancementOptions)
-                        val outFile = File(dir, "enhanced_page_${page.pageIndex}.png")
+                        val outFile = File(dir, "enhanced_page_${page.pageIndex}.jpg")
                         FileOutputStream(outFile).use { stream ->
-                            enhanced.compress(Bitmap.CompressFormat.PNG, 92, stream)
+                            enhanced.compress(Bitmap.CompressFormat.JPEG, 88, stream)
                         }
                         enhanced.recycle()
                         bmp.recycle()
@@ -491,8 +506,14 @@ class ProjectRepository(
                     } else page
                 } else page
             }
-            doc = doc.copy(pages = enhancedPages)
-            updateStage(StageId.ENHANCE_IMAGES, StageStatus.COMPLETED, 1f, "تم حفظ النسخ المحسّنة مع الإبقاء على الأصل", System.currentTimeMillis() - t0)
+            val enhanceMs = System.currentTimeMillis() - t0
+            doc = doc.copy(
+                pages = enhancedPages,
+                metrics = (doc.metrics ?: PipelineMetrics()).copy(
+                    imageEnhanceMs = enhanceMs
+                )
+            )
+            updateStage(StageId.ENHANCE_IMAGES, StageStatus.COMPLETED, 1f, "تم حفظ النسخ المحسّنة مع الإبقاء على الأصل", enhanceMs)
             saveDocument(doc, status = "PROCESSING")
         }
 
@@ -542,6 +563,7 @@ class ProjectRepository(
                         }
                     )
                     try {
+                        val baseMetrics = doc.metrics ?: PipelineMetrics()
                         val analyzedPages = geminiRepo.analyzeDocument(
                             pages = doc.pages,
                             selectedLanguages = doc.metadata.detectedLanguages,
@@ -574,6 +596,24 @@ class ProjectRepository(
                                 if (target != null && !target.ocrCompleted) {
                                     savePageCheckpoint(doc, target, status = "ERROR")
                                 }
+                            },
+                            onMetricsUpdated = { m ->
+                                doc = doc.copy(
+                                    metrics = baseMetrics.copy(
+                                        imageEncodeMs = baseMetrics.imageEncodeMs + m.imageEncodeMs,
+                                        geminiWaitMs = baseMetrics.geminiWaitMs + m.geminiWaitMs,
+                                        pacingWaitMs = baseMetrics.pacingWaitMs + m.pacingWaitMs,
+                                        apiRequestsUsed = baseMetrics.apiRequestsUsed + m.apiRequestsUsed,
+                                        retryCount = baseMetrics.retryCount + m.retryCount,
+                                        rateLimit429Count = baseMetrics.rateLimit429Count + m.rateLimit429Count,
+                                        fallbackSplitCount = baseMetrics.fallbackSplitCount + m.fallbackSplitCount,
+                                        geminiPagesCount = baseMetrics.geminiPagesCount + m.geminiPagesCompleted,
+                                        activeBatchSize = m.activeBatchSize,
+                                        modelId = m.modelId,
+                                        isFreeTierPacing = m.isFreeTierPacing,
+                                        totalDurationMs = doc.stages.sumOf { it.durationMs }
+                                    )
+                                )
                             }
                         )
                         val incompleteAfter = analyzedPages.count { !it.ocrCompleted }
@@ -677,6 +717,12 @@ class ProjectRepository(
         saveDocument(doc, status = "READY")
         saveVersionSnapshot(doc, "النسخة الأولية بعد إعادة البناء")
         updateStage(StageId.PREPARE_EDITOR, StageStatus.COMPLETED, 1f, "جاهز للتحرير والتصدير", System.currentTimeMillis() - t0)
+        val totalMs = doc.stages.sumOf { it.durationMs }
+        doc = doc.copy(
+            metrics = (doc.metrics ?: PipelineMetrics()).copy(
+                totalDurationMs = totalMs
+            )
+        )
         saveDocument(doc, status = "READY")
 
         doc

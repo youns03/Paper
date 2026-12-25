@@ -206,6 +206,25 @@ data class DocumentMetadata(
 )
 
 @JsonClass(generateAdapter = true)
+data class PipelineMetrics(
+    val totalDurationMs: Long = 0L,
+    val imageRenderMs: Long = 0L,
+    val imageEnhanceMs: Long = 0L,
+    val imageEncodeMs: Long = 0L,
+    val geminiWaitMs: Long = 0L,
+    val pacingWaitMs: Long = 0L,
+    val apiRequestsUsed: Int = 0,
+    val retryCount: Int = 0,
+    val rateLimit429Count: Int = 0,
+    val fallbackSplitCount: Int = 0,
+    val localPagesCount: Int = 0,
+    val geminiPagesCount: Int = 0,
+    val activeBatchSize: Int = 0,
+    val modelId: String = "",
+    val isFreeTierPacing: Boolean = true
+)
+
+@JsonClass(generateAdapter = true)
 data class ProjectDocument(
     val id: String = UUID.randomUUID().toString(),
     val metadata: DocumentMetadata = DocumentMetadata(),
@@ -218,7 +237,8 @@ data class ProjectDocument(
     val showPageNumbers: Boolean = true,
     val pages: List<DocumentPage> = emptyList(),
     val stages: List<ProcessingStageState> = defaultStages(),
-    val isPlaceholderAiUsed: Boolean = false
+    val isPlaceholderAiUsed: Boolean = false,
+    val metrics: PipelineMetrics? = null
 )
 
 fun defaultStages(): List<ProcessingStageState> = StageId.entries.map {

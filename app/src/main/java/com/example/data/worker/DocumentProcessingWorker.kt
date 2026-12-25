@@ -1,15 +1,24 @@
 package com.example.data.worker
 
+import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
+import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import com.example.MainActivity
 import com.example.core.prefs.UserPreferencesRepository
 import com.example.data.ai.AndroidNetworkMonitor
 import com.example.data.ai.GeminiDocumentAiRepository
@@ -23,15 +32,21 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 
 /**
- * Runs a document pipeline outside the ViewModel process lifetime.
+ * Runs a document pipeline outside the ViewModel/Activity lifecycle.
  *
  * The source PDF and the latest ProjectDocument checkpoint are persisted before work is enqueued.
+ * All projects share [GLOBAL_QUEUE_NAME] (APPEND_OR_REPLACE) so multiple jobs execute serially
+ * instead of competing for the same Free Tier RPM quota or spiking device RAM.
  * A WorkManager retry reloads the document from Room and resumes at the first incomplete stage.
  */
 class DocumentProcessingWorker(
     appContext: Context,
     workerParams: WorkerParameters
 ) : CoroutineWorker(appContext, workerParams) {
+
+    private var lastNotificationUpdateMs: Long = 0L
+    private var lastNotifiedPages: Int = -1
+    private var lastNotifiedStage: String = ""
 
     companion object {
         const val KEY_PROJECT_ID = "project_id"
@@ -45,8 +60,23 @@ class DocumentProcessingWorker(
         const val KEY_PROGRESS_TOTAL_PAGES = "progress_total_pages"
         const val KEY_PROGRESS_FRACTION = "progress_fraction"
 
+        const val EXTRA_OPEN_PROJECT_ID = "open_project_id"
+        const val GLOBAL_QUEUE_NAME = "paper-document-processing-queue"
         const val TAG = "paper-document-processing"
+        const val PROJECT_TAG_PREFIX = "paper-project-"
         private const val MAX_TRANSIENT_RETRIES = 8
+        private const val CHANNEL_ID = "paper_document_processing"
+        private const val NOTIFICATION_ID_BASE = 4300
+        private const val RESULT_NOTIFICATION_OFFSET = 10_000
+        private const val NOTIFICATION_THROTTLE_MS = 750L
+
+        fun uniqueWorkName(projectId: String): String = "paper-processing-$projectId"
+        fun projectTag(projectId: String): String = "$PROJECT_TAG_PREFIX$projectId"
+
+        fun extractProjectIdFromTags(tags: Set<String>): String? =
+            tags.firstOrNull { it.startsWith(PROJECT_TAG_PREFIX) }
+                ?.removePrefix(PROJECT_TAG_PREFIX)
+                ?.takeIf { it.isNotBlank() }
 
         internal fun isRetryableFailure(message: String): Boolean {
             val normalized = message.lowercase()
@@ -101,10 +131,6 @@ class DocumentProcessingWorker(
             )
             return transient.any { normalized.contains(it) }
         }
-        private const val CHANNEL_ID = "paper_document_processing"
-        private const val NOTIFICATION_ID_BASE = 4300
-
-        fun uniqueWorkName(projectId: String): String = "paper-processing-$projectId"
     }
 
     override suspend fun doWork(): Result {
@@ -121,12 +147,13 @@ class DocumentProcessingWorker(
             isNetworkAvailable = { networkMonitor.isCurrentlyOnline() }
         )
         val repository = ProjectRepository(applicationContext, database.projectDao(), aiRepository)
-        var document: ProjectDocument = repository.loadDocument(projectId)
+        val document: ProjectDocument = repository.loadDocument(projectId)
             ?: run {
                 networkMonitor.dispose()
                 return Result.failure(workDataOf(KEY_ERROR to "تعذّر العثور على نسخة المشروع المحفوظة."))
             }
 
+        val docTitle = document.metadata.title.ifBlank { document.metadata.sourceFileName }.ifBlank { "ورق ستوديو" }
         val requestedStart = inputData.getString(KEY_START_STAGE)
             ?.let { name -> runCatching { StageId.valueOf(name) }.getOrNull() }
         val forceStartStage = inputData.getBoolean(KEY_FORCE_START_STAGE, false)
@@ -139,22 +166,54 @@ class DocumentProcessingWorker(
             return Result.success()
         }
 
+        ensureNotificationChannel()
+
         return try {
-            setForeground(createForegroundInfo(projectId))
+            val initialCompleted = document.pages.count { it.ocrCompleted }
+            val initialTotal = document.pages.size.coerceAtLeast(document.metadata.pageCount)
+            setForeground(
+                createForegroundInfo(
+                    projectId = projectId,
+                    title = docTitle,
+                    completedPages = initialCompleted,
+                    totalPages = initialTotal,
+                    contentText = "جارٍ تجهيز ومعالجة المستند وحفظ التقدم…",
+                    fraction = if (initialTotal > 0) initialCompleted.toFloat() / initialTotal else -1f
+                )
+            )
             val result = repository.runPipeline(
                 initialDoc = document,
                 isBuiltInSample = inputData.getBoolean(KEY_IS_BUILT_IN_SAMPLE, false),
                 startFromStage = startFrom
             ) { progressDocument ->
                 val activeStage = progressDocument.stages.firstOrNull { it.status == StageStatus.RUNNING }
+                val completedPages = progressDocument.pages.count { it.ocrCompleted }
+                val totalPages = progressDocument.pages.size.coerceAtLeast(progressDocument.metadata.pageCount)
+                val fraction = activeStage?.progress ?: 0f
+                val message = activeStage?.message ?: ""
+                val stageKey = activeStage?.id?.name ?: ""
                 setProgressAsync(
                     workDataOf(
-                        KEY_PROGRESS_STAGE to (activeStage?.id?.name ?: ""),
-                        KEY_PROGRESS_COMPLETED_PAGES to progressDocument.pages.count { it.ocrCompleted },
-                        KEY_PROGRESS_TOTAL_PAGES to progressDocument.pages.size,
-                        KEY_PROGRESS_FRACTION to (activeStage?.progress ?: 0f),
-                        KEY_PROGRESS_MESSAGE to (activeStage?.message ?: "")
+                        KEY_PROGRESS_STAGE to stageKey,
+                        KEY_PROGRESS_COMPLETED_PAGES to completedPages,
+                        KEY_PROGRESS_TOTAL_PAGES to totalPages,
+                        KEY_PROGRESS_FRACTION to fraction,
+                        KEY_PROGRESS_MESSAGE to message
                     )
+                )
+                updateProgressNotification(
+                    projectId = projectId,
+                    title = docTitle,
+                    completedPages = completedPages,
+                    totalPages = totalPages,
+                    stageKey = stageKey,
+                    contentText = message.ifBlank { "جارٍ المعالجة ($completedPages من $totalPages)…" },
+                    fraction = if (activeStage?.id == StageId.OCR_LAYOUT && totalPages > 0) {
+                        completedPages.toFloat() / totalPages
+                    } else {
+                        fraction
+                    },
+                    force = false
                 )
             }
 
@@ -178,24 +237,49 @@ class DocumentProcessingWorker(
                         }
                     )
                     repository.saveDocument(waitingDoc, status = "PROCESSING")
+                    val donePages = waitingDoc.pages.count { it.ocrCompleted }
+                    val totalPages = waitingDoc.pages.size.coerceAtLeast(waitingDoc.metadata.pageCount)
                     setProgressAsync(
                         workDataOf(
                             KEY_PROGRESS_STAGE to failedStage.id.name,
-                            KEY_PROGRESS_COMPLETED_PAGES to waitingDoc.pages.count { it.ocrCompleted },
-                            KEY_PROGRESS_TOTAL_PAGES to waitingDoc.pages.size,
+                            KEY_PROGRESS_COMPLETED_PAGES to donePages,
+                            KEY_PROGRESS_TOTAL_PAGES to totalPages,
                             KEY_PROGRESS_FRACTION to failedStage.progress,
                             KEY_PROGRESS_MESSAGE to waitMessage
                         )
                     )
+                    updateProgressNotification(
+                        projectId = projectId,
+                        title = docTitle,
+                        completedPages = donePages,
+                        totalPages = totalPages,
+                        stageKey = failedStage.id.name,
+                        contentText = waitMessage,
+                        fraction = if (totalPages > 0) donePages.toFloat() / totalPages else -1f,
+                        force = true
+                    )
                     Result.retry()
                 } else {
+                    postCompletionNotification(
+                        projectId = projectId,
+                        title = docTitle,
+                        text = "توقفت المعالجة — يمكنك الاستئناف من آخر صفحة محفوظة.",
+                        isError = true
+                    )
                     Result.failure(workDataOf(KEY_ERROR to failureMessage))
                 }
             } else {
+                val totalPages = result.pages.size
+                postCompletionNotification(
+                    projectId = projectId,
+                    title = docTitle,
+                    text = "اكتملت معالجة $totalPages صفحة وأصبح المستند جاهزًا للتحرير والتصدير.",
+                    isError = false
+                )
                 Result.success(
                     workDataOf(
                         KEY_PROJECT_ID to projectId,
-                        KEY_PROGRESS_TOTAL_PAGES to result.pages.size
+                        KEY_PROGRESS_TOTAL_PAGES to totalPages
                     )
                 )
             }
@@ -226,6 +310,12 @@ class DocumentProcessingWorker(
             if (shouldRetry) {
                 Result.retry()
             } else {
+                postCompletionNotification(
+                    projectId = projectId,
+                    title = docTitle,
+                    text = "توقفت المعالجة — افتح التطبيق لمراجعة السبب والاستئناف.",
+                    isError = true
+                )
                 Result.failure(workDataOf(KEY_ERROR to classified.userMessageAr))
             }
         } finally {
@@ -239,22 +329,69 @@ class DocumentProcessingWorker(
             state != StageStatus.COMPLETED && state != StageStatus.SKIPPED
         }
 
-    private fun createForegroundInfo(projectId: String): ForegroundInfo {
-        val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    private fun canPostNotifications(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                applicationContext,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             manager.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
                     "معالجة المستندات",
                     NotificationManager.IMPORTANCE_LOW
-                )
+                ).apply {
+                    description = "يعرض تقدّم معالجة ملفات PDF في الخلفية مع إمكانية الإيقاف والعودة للمشروع."
+                    setShowBadge(false)
+                }
             )
         }
+    }
 
-        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+    private fun openProjectPendingIntent(projectId: String): PendingIntent {
+        val intent = Intent(applicationContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_PROJECT_ID, projectId)
+        }
+        return PendingIntent.getActivity(
+            applicationContext,
+            projectId.hashCode().and(0xFFFF),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun notificationIdFor(projectId: String): Int =
+        NOTIFICATION_ID_BASE + (projectId.hashCode().and(0x3FFF))
+
+    private fun buildOngoingNotification(
+        projectId: String,
+        title: String,
+        completedPages: Int,
+        totalPages: Int,
+        contentText: String,
+        fraction: Float
+    ): Notification {
+        val progressMax = 100
+        val indeterminate = fraction < 0f
+        val progressValue = (fraction.coerceIn(0f, 1f) * progressMax).toInt()
+        val header = if (totalPages > 0) "$title ($completedPages/$totalPages)" else title
+
+        return NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle("ورق ستوديو")
-            .setContentText("جارٍ معالجة المستند وحفظ التقدم على الجهاز…")
+            .setContentTitle(header)
+            .setContentText(contentText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
+            .setContentIntent(openProjectPendingIntent(projectId))
+            .setProgress(progressMax, progressValue, indeterminate)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -262,11 +399,29 @@ class DocumentProcessingWorker(
                 NotificationCompat.Action(
                     android.R.drawable.ic_menu_close_clear_cancel,
                     "إيقاف",
-                    androidx.work.WorkManager.getInstance(applicationContext).createCancelPendingIntent(id)
+                    WorkManager.getInstance(applicationContext).createCancelPendingIntent(id)
                 )
             )
             .build()
-        val notificationId = NOTIFICATION_ID_BASE + (projectId.hashCode().and(0x3FFF))
+    }
+
+    private fun createForegroundInfo(
+        projectId: String,
+        title: String,
+        completedPages: Int,
+        totalPages: Int,
+        contentText: String,
+        fraction: Float
+    ): ForegroundInfo {
+        val notification = buildOngoingNotification(
+            projectId = projectId,
+            title = title,
+            completedPages = completedPages,
+            totalPages = totalPages,
+            contentText = contentText,
+            fraction = fraction
+        )
+        val notificationId = notificationIdFor(projectId)
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ForegroundInfo(
                 notificationId,
@@ -275,6 +430,69 @@ class DocumentProcessingWorker(
             )
         } else {
             ForegroundInfo(notificationId, notification)
+        }
+    }
+
+    private fun updateProgressNotification(
+        projectId: String,
+        title: String,
+        completedPages: Int,
+        totalPages: Int,
+        stageKey: String,
+        contentText: String,
+        fraction: Float,
+        force: Boolean
+    ) {
+        if (!canPostNotifications()) return
+        val now = SystemClock.elapsedRealtime()
+        val changed = completedPages != lastNotifiedPages || stageKey != lastNotifiedStage
+        if (!force && !changed && (now - lastNotificationUpdateMs) < NOTIFICATION_THROTTLE_MS) {
+            return
+        }
+        if (!force && (now - lastNotificationUpdateMs) < 350L && stageKey == lastNotifiedStage) {
+            return
+        }
+        lastNotificationUpdateMs = now
+        lastNotifiedPages = completedPages
+        lastNotifiedStage = stageKey
+
+        val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        runCatching {
+            manager.notify(
+                notificationIdFor(projectId),
+                buildOngoingNotification(
+                    projectId = projectId,
+                    title = title,
+                    completedPages = completedPages,
+                    totalPages = totalPages,
+                    contentText = contentText,
+                    fraction = fraction
+                )
+            )
+        }
+    }
+
+    private fun postCompletionNotification(
+        projectId: String,
+        title: String,
+        text: String,
+        isError: Boolean
+    ) {
+        if (!canPostNotifications()) return
+        val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+            .setSmallIcon(
+                if (isError) android.R.drawable.stat_notify_error
+                else android.R.drawable.stat_sys_download_done
+            )
+            .setContentTitle(title)
+            .setContentText(text)
+            .setContentIntent(openProjectPendingIntent(projectId))
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .build()
+        runCatching {
+            manager.notify(notificationIdFor(projectId) + RESULT_NOTIFICATION_OFFSET, notification)
         }
     }
 }

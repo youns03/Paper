@@ -44,7 +44,9 @@ import com.example.domain.model.TextDirection
 import com.example.domain.model.ThemePreference
 import com.example.domain.model.defaultStages
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -119,6 +121,7 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         refreshStorageUsage()
+        attachActiveBackgroundWork()
     }
 
     override fun onCleared() {
@@ -373,9 +376,9 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cancelProcessing() {
         val doc = _activeDocument.value ?: return
-        WorkManager.getInstance(getApplication()).cancelUniqueWork(
-            DocumentProcessingWorker.uniqueWorkName(doc.id)
-        )
+        val wm = WorkManager.getInstance(getApplication())
+        wm.cancelAllWorkByTag(DocumentProcessingWorker.projectTag(doc.id))
+        wm.cancelUniqueWork(DocumentProcessingWorker.uniqueWorkName(doc.id))
         _isProcessing.value = false
         viewModelScope.launch {
             val paused = doc.copy(
@@ -419,6 +422,24 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isProcessing.value = true
             try {
+                val wm = WorkManager.getInstance(getApplication())
+                val projectTag = DocumentProcessingWorker.projectTag(doc.id)
+                // Deduplicate: if this exact project already has an active/queued job, re-attach
+                // observation instead of scheduling a duplicate worker.
+                val existingForProject = withContext(Dispatchers.IO) {
+                    runCatching { wm.getWorkInfosByTag(projectTag).get() }
+                        .getOrDefault(emptyList())
+                }
+                val alreadyActive = existingForProject.any {
+                    it.state == WorkInfo.State.ENQUEUED ||
+                        it.state == WorkInfo.State.RUNNING ||
+                        it.state == WorkInfo.State.BLOCKED
+                }
+                if (alreadyActive) {
+                    observeProcessingWork(doc.id)
+                    return@launch
+                }
+
                 // The project must exist in Room before WorkManager starts. The worker can then
                 // recover it after process death and continue from its last durable checkpoint.
                 repo.saveDocument(doc, status = "QUEUED")
@@ -437,11 +458,14 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
                             .build()
                     )
                     .addTag(DocumentProcessingWorker.TAG)
+                    .addTag(projectTag)
                     .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
                     .build()
-                WorkManager.getInstance(getApplication()).enqueueUniqueWork(
-                    DocumentProcessingWorker.uniqueWorkName(doc.id),
-                    ExistingWorkPolicy.REPLACE,
+                // Global serialized queue ensures multiple projects never compete for the same
+                // Gemini Free Tier RPM quota or spike device memory simultaneously.
+                wm.enqueueUniqueWork(
+                    DocumentProcessingWorker.GLOBAL_QUEUE_NAME,
+                    ExistingWorkPolicy.APPEND_OR_REPLACE,
                     request
                 )
                 observeProcessingWork(doc.id)
@@ -456,12 +480,49 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Re-attaches live progress observation when the user reopens the app after
+     * backgrounding, closing the Activity, or OS process death without creating a new job.
+     */
+    private fun attachActiveBackgroundWork() {
+        viewModelScope.launch {
+            val activeWork = withContext(Dispatchers.IO) {
+                runCatching {
+                    WorkManager.getInstance(getApplication())
+                        .getWorkInfosByTag(DocumentProcessingWorker.TAG)
+                        .get()
+                }.getOrDefault(emptyList())
+            }.firstOrNull {
+                it.state == WorkInfo.State.RUNNING ||
+                    it.state == WorkInfo.State.ENQUEUED ||
+                    it.state == WorkInfo.State.BLOCKED
+            } ?: return@launch
+
+            val projectId = DocumentProcessingWorker.extractProjectIdFromTags(activeWork.tags)
+                ?: return@launch
+            if (_activeDocument.value == null) {
+                runCatching { repo.loadDocument(projectId) }.getOrNull()?.let { loaded ->
+                    _activeDocument.value = loaded
+                    _qualityIssues.value = QualityEngine.analyzeDocument(loaded)
+                }
+            }
+            if (_activeDocument.value?.id == projectId) {
+                observeProcessingWork(projectId)
+            }
+        }
+    }
+
+    fun openProjectFromNotification(projectId: String) {
+        if (projectId.isBlank()) return
+        openProject(projectId, AppScreen.Pipeline)
+    }
+
     private fun observeProcessingWork(projectId: String) {
         processingObserverJob?.cancel()
         processingObserverJob = viewModelScope.launch {
-            val uniqueName = DocumentProcessingWorker.uniqueWorkName(projectId)
+            val projectTag = DocumentProcessingWorker.projectTag(projectId)
             WorkManager.getInstance(getApplication())
-                .getWorkInfosForUniqueWorkFlow(uniqueName)
+                .getWorkInfosByTagFlow(projectTag)
                 .takeWhile { workInfos ->
                     val work = workInfos.firstOrNull {
                         it.state == WorkInfo.State.ENQUEUED ||

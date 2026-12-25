@@ -253,9 +253,9 @@ object PdfProcessor {
             canvas.drawColor(Color.WHITE)
             page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
 
-            val outFile = File(outputDir, "original_page_$pageIndex.png")
+            val outFile = File(outputDir, "original_page_$pageIndex.jpg")
             FileOutputStream(outFile).use { stream ->
-                bitmap.compress(Bitmap.CompressFormat.PNG, 92, stream)
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 92, stream)
             }
 
             val classification = classifyBitmap(bitmap)
@@ -275,7 +275,8 @@ object PdfProcessor {
 
     /**
      * Heuristic page classification using luminance distribution, saturation,
-     * and horizontal/vertical ruling line continuity.
+     * and horizontal/vertical ruling line continuity. Reads one row at a time to
+     * avoid thousands of per-pixel JNI getPixel() calls.
      */
     private fun classifyBitmap(bitmap: Bitmap): Triple<PageType, Float, Float> {
         val w = bitmap.width
@@ -288,25 +289,27 @@ object PdfProcessor {
         var total = 0
         val rowDark = IntArray(h / stepY + 1)
         val colDark = IntArray(w / stepX + 1)
+        val rowPixels = IntArray(w)
 
         var gy = 0
         var y = 0
         while (y < h && gy < rowDark.size) {
+            bitmap.getPixels(rowPixels, 0, w, 0, y, w, 1)
             var gx = 0
             var x = 0
             while (x < w && gx < colDark.size) {
-                val p = bitmap.getPixel(x, y)
-                val r = Color.red(p)
-                val g = Color.green(p)
-                val b = Color.blue(p)
-                val lum = 0.299f * r + 0.587f * g + 0.114f * b
+                val p = rowPixels[x]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                val lum = (r * 77 + g * 150 + b * 29) shr 8
                 val chroma = max(abs(r - g), max(abs(g - b), abs(r - b)))
-                if (lum < 185f) {
+                if (lum < 185) {
                     darkCount++
                     rowDark[gy]++
                     colDark[gx]++
                 }
-                if (chroma > 35 && lum < 235f) {
+                if (chroma > 35 && lum < 235) {
                     coloredCount++
                 }
                 total++
