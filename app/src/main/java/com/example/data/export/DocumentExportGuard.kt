@@ -68,6 +68,13 @@ object DocumentExportGuard {
     internal fun requiresOriginalPageFallback(page: DocumentPage): Boolean {
         if (page.blocks.any { !hasValidNormalizedBox(it.boundingBox) }) return true
 
+        val textBlocks = page.blocks.filter { it.type != BlockType.IMAGE }
+        val reviewRatio = textBlocks.count {
+            it.verificationStatus == VerificationStatus.NEEDS_REVIEW ||
+                it.verificationStatus == VerificationStatus.UNREADABLE
+        }.toFloat() / textBlocks.size.coerceAtLeast(1)
+        if (textBlocks.isNotEmpty() && reviewRatio >= 0.65f) return true
+
         return page.blocks.any { block ->
             if (block.verificationStatus == VerificationStatus.UNREADABLE) {
                 true
