@@ -150,7 +150,13 @@ class OnDeviceDocumentAiRepository(
                 region.type == BlockType.FOOTER ||
                 region.type == BlockType.HEADING_2
             val initialResult = primary.recognizeRegion(crop, languages, singleLine)
-                ?: return null
+                ?: return unreadableRegionBlock(
+                    region = region,
+                    languages = languages,
+                    pageQuality = pageQuality,
+                    engineId = primary.engineId,
+                    reason = "لم يُرجع محرك OCR نتيجة لهذه المنطقة؛ حُفظ موضعها كمنطقة غير مقروءة للمراجعة بدل إسقاطها."
+                )
             val initialPost = ArabicTextPostProcessor.process(initialResult.text, isTableCell = false)
             val (shouldRetry, shouldCrossCheck) = OcrVerificationEngine.needsVerification(
                 primary = initialResult,
@@ -232,6 +238,38 @@ class OnDeviceDocumentAiRepository(
         }
     }
 
+    private fun unreadableRegionBlock(
+        region: LayoutRegion,
+        languages: List<String>,
+        pageQuality: ImageQualityMetrics,
+        engineId: String,
+        reason: String
+    ): DocumentBlock {
+        val language = when {
+            languages.any { it.lowercase().startsWith("ar") } -> "ar"
+            languages.any { it.lowercase().startsWith("fr") } -> "fr"
+            languages.any { it.lowercase().startsWith("en") } -> "en"
+            else -> "ar"
+        }
+        return DocumentBlock(
+            type = region.type,
+            text = "",
+            originalText = "",
+            rawOcrText = "",
+            language = language,
+            confidence = 0f,
+            readingOrder = region.readingOrder,
+            boundingBox = region.box,
+            style = BlockStyle(direction = region.direction),
+            sourceNote = "on-device:unreadable-region",
+            engineSource = engineId,
+            verificationStatus = VerificationStatus.UNREADABLE,
+            uncertaintyReasons = listOf(reason),
+            imageQualityScore = pageQuality.qualityScore,
+            isVerified = false
+        )
+    }
+
     private fun processTableRegion(
         bitmap: Bitmap,
         region: LayoutRegion,
@@ -288,6 +326,8 @@ class OnDeviceDocumentAiRepository(
                         }
                     } else {
                         rowCells += ""
+                        anyNeedsReview = true
+                        reasons += "تعذّر استخراج نص من إحدى خلايا الجدول؛ تُركت الخلية ظاهرة للمراجعة بدل اعتبارها مقروءة."
                     }
                 } finally {
                     if (cellCrop !== bitmap) cellCrop.recycle()
@@ -311,10 +351,11 @@ class OnDeviceDocumentAiRepository(
             tableData = TableData(rows = rowsData, hasHeaderRow = rowsData.size > 1, isRtl = isRtl),
             sourceNote = "on-device:table-grid",
             engineSource = if (secondary != null) "${primary.engineId}+${secondary.engineId}" else primary.engineId,
-            verificationStatus = if (anyNeedsReview || avgConf < OcrVerificationEngine.HIGH_CONFIDENCE_THRESHOLD) {
-                VerificationStatus.NEEDS_REVIEW
-            } else {
-                VerificationStatus.HIGH_CONFIDENCE
+            verificationStatus = when {
+                cellConfs.isEmpty() -> VerificationStatus.UNREADABLE
+                anyNeedsReview || avgConf < OcrVerificationEngine.HIGH_CONFIDENCE_THRESHOLD ->
+                    VerificationStatus.NEEDS_REVIEW
+                else -> VerificationStatus.HIGH_CONFIDENCE
             },
             uncertaintyReasons = reasons.distinct().take(4),
             imageQualityScore = pageQuality.qualityScore,
