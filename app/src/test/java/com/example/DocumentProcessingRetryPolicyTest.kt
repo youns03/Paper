@@ -8,64 +8,37 @@ import org.junit.Test
 class DocumentProcessingRetryPolicyTest {
 
     @Test
-    fun backendTimeoutIsRetried() {
+    fun localTemporaryUnavailableFailureIsRetried() {
         assertTrue(
             DocumentProcessingWorker.isRetryableFailure(
-                "انتهت مهلة انتظار اكتمال التحليل على الخادم."
+                "Local model runtime temporarily unavailable."
             )
         )
     }
 
     @Test
-    fun backendTemporaryOutageIsRetried() {
+    fun sqliteBusyFailureIsRetried() {
         assertTrue(
             DocumentProcessingWorker.isRetryableFailure(
-                "توقف الاتصال بخادم Paper. المهمة محفوظة ويمكن استئناف المتابعة."
+                "SQLite_BUSY: database is locked"
             )
         )
     }
 
     @Test
-    fun server503IsRetried() {
+    fun localDiskIoFailureIsRetried() {
         assertTrue(
             DocumentProcessingWorker.isRetryableFailure(
-                "HTTP 503 Service Unavailable"
+                "disk I/O error while saving the current page checkpoint"
             )
         )
     }
 
     @Test
-    fun connectionResetIsRetriedFromSavedCheckpoint() {
+    fun interruptedLocalIoIsRetried() {
         assertTrue(
             DocumentProcessingWorker.isRetryableFailure(
-                "Connection reset by peer"
-            )
-        )
-    }
-
-    @Test
-    fun missingBackendUrlIsNotRetriedAutomatically() {
-        assertFalse(
-            DocumentProcessingWorker.isRetryableFailure(
-                "عنوان خادم Paper الذاتي غير مضاف أو غير صالح."
-            )
-        )
-    }
-
-    @Test
-    fun unauthorizedBackendTokenIsNotRetriedAutomatically() {
-        assertFalse(
-            DocumentProcessingWorker.isRetryableFailure(
-                "HTTP 401 Authentication required: تحقق من رمز الوصول PAPER_API_TOKEN."
-            )
-        )
-    }
-
-    @Test
-    fun httpsRequiredErrorIsNotRetriedAutomatically() {
-        assertFalse(
-            DocumentProcessingWorker.isRetryableFailure(
-                "يرجى إدخال عنوان HTTPS صالح لخادم Paper."
+                "Interrupted system call while reading a local page"
             )
         )
     }
@@ -74,16 +47,50 @@ class DocumentProcessingRetryPolicyTest {
     fun missingOcrEngineIsNotRetriedAutomatically() {
         assertFalse(
             DocumentProcessingWorker.isRetryableFailure(
-                "No OCR engine is available on the self-hosted server."
+                "No OCR engine is available on this device."
             )
         )
     }
 
     @Test
-    fun payloadTooLargeIsNotRetriedAutomatically() {
+    fun missingSourceFileIsNotRetriedAutomatically() {
         assertFalse(
             DocumentProcessingWorker.isRetryableFailure(
-                "HTTP 413 File exceeds the configured upload limit."
+                "PDF source file is missing or empty."
+            )
+        )
+    }
+
+    @Test
+    fun permissionFailureIsNotRetriedAutomatically() {
+        assertFalse(
+            DocumentProcessingWorker.isRetryableFailure(
+                "Permission denied while opening the source document."
+            )
+        )
+    }
+
+    @Test
+    fun obsoleteBackendAndHttpFailuresAreNotRetried() {
+        listOf(
+            "HTTP 503 Service Unavailable",
+            "HTTP 401 Authentication required",
+            "Connection reset by peer",
+            "Socket timeout while contacting server",
+            "عنوان خادم Paper الذاتي غير مضاف أو غير صالح."
+        ).forEach { message ->
+            assertFalse(
+                "Obsolete network/backend failure must not be retried: $message",
+                DocumentProcessingWorker.isRetryableFailure(message)
+            )
+        }
+    }
+
+    @Test
+    fun genericTimeoutIsNotTreatedAsLocalRetryableFailure() {
+        assertFalse(
+            DocumentProcessingWorker.isRetryableFailure(
+                "Request timed out while waiting for remote server."
             )
         )
     }
