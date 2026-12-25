@@ -26,7 +26,10 @@ import kotlin.math.max
  */
 object PdfDigitalTextExtractor {
 
-    private const val MIN_MEANINGFUL_CHARACTERS = 16
+    // Short digital pages (e.g. labels, totals, page numbers) are valid text layers too.
+    // Reject only empty/one-glyph noise; page classification and export checks provide
+    // the additional safeguards instead of an arbitrary paragraph-length threshold.
+    private const val MIN_MEANINGFUL_CHARACTERS = 2
     private const val PDFBOX_MEMORY_LIMIT_BYTES = 32L * 1024L * 1024L
 
     fun extract(context: Context, pdfFile: File): Map<Int, List<DocumentBlock>> {
