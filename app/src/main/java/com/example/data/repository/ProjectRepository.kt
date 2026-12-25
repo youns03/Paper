@@ -625,11 +625,9 @@ class ProjectRepository(
                         doc = doc.copy(
                             metrics = baseMetrics.copy(
                                 backendOcrPagesCount = pendingPageCount,
-                                engineName = if (onDeviceRepo.modelStorage.hasOnnxArabicRecognition()) {
-                                    "on-device:onnx+tesseract"
-                                } else {
-                                    "on-device:tesseract"
-                                }
+                                // ONNX readiness is deliberately disabled until the detector/crop pipeline is complete.
+                                // Report only the engine that selectEngines() can actually execute.
+                                engineName = "on-device:tesseract"
                             )
                         )
                         updateStage(
@@ -669,7 +667,7 @@ class ProjectRepository(
                         realFraction,
                         message,
                         System.currentTimeMillis() - t0,
-                        "يرجى ضبط عنوان خادم Paper الذاتي في الإعدادات. الصفحات الرقمية المكتملة محفوظة."
+                        "تعذّر تهيئة محرك OCR المحلي. الصفحات الرقمية المكتملة محفوظة؛ ثبّت نماذج اللغة المطلوبة ثم أعد المحاولة."
                     )
                     saveDocument(doc, status = "ERROR")
                 }
