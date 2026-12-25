@@ -64,25 +64,11 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
         val key = candidateKey.trim()
         if (key.isBlank()) return GeminiConnectionResult(false, "أدخل مفتاح Gemini أولاً.")
         return try {
-            val models = fetchAvailableModels(key)
-            if (DEFAULT_MODEL !in models) {
-                return GeminiConnectionResult(
-                    false,
-                    "المفتاح وصل إلى Gemini، لكن النموذج ${DEFAULT_MODEL} غير ظاهر ضمن النماذج المتاحة لهذا المشروع. " +
-                        "لم نبدأ معالجة الملف. اختر نموذجًا متاحًا أو تحقق من صلاحيات المشروع."
-                )
-            }
-            val text = post(key, JSONArray().put(
-                JSONObject().put("type", "text").put("text", "Reply with exactly: PAPER_GEMINI_OK")
-            ))
-            if (text.contains("PAPER_GEMINI_OK", true)) {
-                GeminiConnectionResult(
-                    true,
-                    "نجح الاختبار الكامل: المفتاح مقبول، والنموذج ${DEFAULT_MODEL} متاح، وطلب توليد نص حقيقي يعمل."
-                )
-            } else {
-                GeminiConnectionResult(false, "وصل الرد من Gemini، لكن تعذّر التحقق من صيغة الاختبار.")
-            }
+            verifyApiReady(key)
+            GeminiConnectionResult(
+                true,
+                "نجح الاختبار الكامل: المفتاح مقبول، والنموذج ${DEFAULT_MODEL} متاح، وطلب توليد نص حقيقي يعمل."
+            )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -103,15 +89,9 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
         var completed = pages.count { it.ocrCompleted }
         if (pending.isEmpty()) return result
 
-        // Fail before uploading any page images if the account, region, or model
-        // is not currently allowed to use the Gemini Developer API.
-        val availableModels = fetchAvailableModels(key)
-        if (DEFAULT_MODEL !in availableModels) {
-            throw IOException(
-                "المفتاح صالح، لكن النموذج ${DEFAULT_MODEL} غير متاح لهذا المشروع حاليًا. " +
-                    "لم تُرسل صور الصفحات إلى Gemini. تحقق من قائمة النماذج والصلاحيات."
-            )
-        }
+        // Validate account/location/model/quota with a tiny text-only request
+        // before uploading any document page image.
+        verifyApiReady(key)
 
         for (batch in pending.chunked(BATCH_SIZE)) {
             val input = JSONArray().put(
@@ -327,10 +307,32 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
     }
 
     /**
-     * Lightweight, non-generative preflight. It detects account/location/API
-     * eligibility failures and model availability before any document image
-     * is uploaded. A successful catalog request is not treated as proof that
-     * generation works; the settings test also performs a tiny generation.
+     * Full preflight: verify API access and model availability, then perform a
+     * minimal text generation. This catches location, key, permission, model,
+     * and current quota failures before document images are uploaded.
+     */
+    private suspend fun verifyApiReady(key: String) {
+        val models = fetchAvailableModels(key)
+        if (DEFAULT_MODEL !in models) {
+            throw IOException(
+                "المفتاح وصل إلى Gemini، لكن النموذج ${DEFAULT_MODEL} غير متاح لهذا المشروع. " +
+                    "لم تُرسل صور الصفحات. اختر نموذجًا متاحًا أو تحقق من صلاحيات المشروع."
+            )
+        }
+        val marker = post(
+            key,
+            JSONArray().put(
+                JSONObject().put("type", "text").put("text", "Reply with exactly: PAPER_PREFLIGHT_OK")
+            )
+        )
+        if (!marker.contains("PAPER_PREFLIGHT_OK", ignoreCase = true)) {
+            throw IOException("وصل الرد من Gemini، لكن فشل التحقق من طلب التوليد التجريبي.")
+        }
+    }
+
+    /**
+     * Catalog lookup is non-generative and detects location/API access errors.
+     * The separate tiny generation above verifies the selected model can run.
      */
     private suspend fun fetchAvailableModels(key: String): Set<String> {
         val request = Request.Builder()
