@@ -77,51 +77,25 @@ class DocumentProcessingWorker(
         internal fun isRetryableFailure(message: String): Boolean {
             val normalized = message.lowercase()
             val permanent = listOf(
-                "عنوان خادم paper الذاتي غير مضاف",
-                "عنوان https صالح",
-                "عنوان الخادم غير صالح",
-                "رمز الوصول",
-                "paper_api_token",
-                "authentication required",
-                "unauthorized",
-                "http 401",
-                "http 403",
-                "http 400",
-                "http 413",
-                "http 422",
                 "محرك ocr غير جاهز",
                 "no ocr engine is available",
-                "permission denied"
+                "permission denied",
+                "file not found",
+                "pdf source file is missing or empty"
             )
             if (permanent.any { normalized.contains(it) }) return false
 
+            // Only retry transient local storage/runtime failures. Network and HTTP retries
+            // belonged to the removed backend path and must not delay an offline OCR failure.
             val transient = listOf(
-                "لا يوجد اتصال فعّال بالإنترنت",
-                "انتهت مهلة الاتصال",
-                "انتهت مهلة استجابة",
-                "انقطع الاتصال أثناء",
                 "temporarily unavailable",
-                "unable to resolve host",
-                "no address associated with hostname",
-                "sockettimeout",
-                "socketexception",
-                "connectexception",
-                "failed to connect",
-                "connection reset",
-                "connection shutdown",
-                "network is unreachable",
-                "no route to host",
-                "econnreset",
-                "timed out",
-                "http 429",
-                "http 500",
-                "http 502",
-                "http 503",
-                "http 504",
-                "تعذّر الاتصال بخادم paper",
-                "توقف الاتصال بخادم paper",
-                "حدث خطأ شبكي أثناء",
-                "انتهت مهلة انتظار اكتمال التحليل على الخادم"
+                "resource temporarily unavailable",
+                "database is locked",
+                "sqlite_busy",
+                "disk i/o error",
+                "input/output error",
+                "interrupted system call",
+                "timed out"
             )
             return transient.any { normalized.contains(it) }
         }
@@ -210,7 +184,7 @@ class DocumentProcessingWorker(
                     ?: failedStage.message.ifBlank { "فشلت معالجة المستند." }
                 val shouldRetry = runAttemptCount < MAX_TRANSIENT_RETRIES && isRetryableFailure(failureMessage)
                 if (shouldRetry) {
-                    val waitMessage = "بانتظار استقرار الاتصال بخادم Paper — ستُستأنف تلقائيًا " +
+                    val waitMessage = "حدث عطل محلي مؤقت — ستُستأنف المعالجة تلقائيًا " +
                         "(محاولة ${runAttemptCount + 1}/$MAX_TRANSIENT_RETRIES). جميع الصفحات المكتملة محفوظة."
                     val waitingDoc = result.copy(
                         stages = result.stages.map { stage ->
@@ -277,7 +251,7 @@ class DocumentProcessingWorker(
             val failedStageId = latest.stages.firstOrNull { it.status == StageStatus.RUNNING }?.id
                 ?: startFrom
             val errorMessage = error.message?.takeIf { it.isNotBlank() }
-                ?: error.javaClass.simpleName.ifBlank { "تعذّر الاتصال بخادم Paper الذاتي." }
+                ?: error.javaClass.simpleName.ifBlank { "تعذّرت المعالجة المحلية." }
             val shouldRetry = runAttemptCount < MAX_TRANSIENT_RETRIES &&
                 isRetryableFailure(errorMessage)
             val updatedDoc = latest.copy(
@@ -285,7 +259,7 @@ class DocumentProcessingWorker(
                     if (stage.id == failedStageId) stage.copy(
                         status = if (shouldRetry) StageStatus.RUNNING else StageStatus.FAILED,
                         message = if (shouldRetry) {
-                            "بانتظار استقرار الاتصال بخادم Paper — ستُستأنف تلقائيًا " +
+                            "حدث عطل محلي مؤقت — ستُستأنف المعالجة تلقائيًا " +
                                 "(محاولة ${runAttemptCount + 1}/$MAX_TRANSIENT_RETRIES). جميع الصفحات المكتملة محفوظة."
                         } else {
                             "توقفت المعالجة. يمكنك استئنافها من هذه المرحلة دون فقدان الصفحات المكتملة."
