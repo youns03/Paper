@@ -67,6 +67,20 @@ class OcrVerificationEngineTest {
     }
 
     @Test
+    fun flagsFragmentedSingleGlyphOutputEvenWhenEngineConfidenceIsHigh() {
+        val primary = OcrRegionResult(
+            "tesseract-best",
+            "ا ب ت 1 7 x y و 4 ع م",
+            0.99f
+        )
+
+        val decision = OcrVerificationEngine.verify(primary, null, sharpQuality)
+
+        assertEquals(VerificationStatus.NEEDS_REVIEW, decision.status)
+        assertTrue(decision.uncertaintyReasons.any { it.contains("تجزئة غير طبيعية") })
+    }
+
+    @Test
     fun marksEmptyNonBlankRegionAsUnreadable() {
         val primary = OcrRegionResult("tesseract-best", "", 0f)
         val decision = OcrVerificationEngine.verify(primary, null, sharpQuality)
