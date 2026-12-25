@@ -216,16 +216,6 @@ fun SettingsScreen(
             }
 
             item {
-                SelfHostedBackendSettingsCard(
-                    currentBaseUrl = prefs.backendBaseUrl,
-                    currentApiToken = prefs.backendApiToken,
-                    onSaveUrl = onBackendBaseUrlChange,
-                    onSaveToken = onBackendApiTokenChange,
-                    onTest = onTestBackendConnection
-                )
-            }
-
-            item {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
@@ -240,7 +230,7 @@ fun SettingsScreen(
                         )
                         Text(
                             "يعمل التطبيق حاليًا بمنظومة معالجة وOCR مستقلة بالكامل دون أي خدمات سحابية مغلقة. " +
-                                "إعادة الصياغة التلقائية معطّلة مؤقتًا لتفادي توليد نصوص غير موثوقة، ويمكن لاحقًا ربط خادم لغوي ذاتي الاستضافة مثل Ollama أو vLLM بنماذج مفتوحة المصدر (مثل Qwen أو Aya أو Llama).",
+                                "إعادة الصياغة التلقائية معطّلة مؤقتًا لتفادي توليد نصوص غير موثوقة؛ ولا تعتمد الوظائف الأساسية على نموذج لغوي أو خادم خارجي.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

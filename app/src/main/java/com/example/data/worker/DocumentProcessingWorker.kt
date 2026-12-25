@@ -19,9 +19,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.example.MainActivity
-import com.example.core.prefs.UserPreferencesRepository
 import com.example.data.ai.AndroidNetworkMonitor
-import com.example.data.ai.BackendDocumentAiRepository
 import com.example.data.ocr.OnDeviceDocumentAiRepository
 import com.example.data.local.AppDatabase
 import com.example.data.repository.ProjectRepository
@@ -29,14 +27,13 @@ import com.example.domain.model.ProjectDocument
 import com.example.domain.model.StageId
 import com.example.domain.model.StageStatus
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.flow.first
 
 /**
  * Runs a document pipeline outside the ViewModel/Activity lifecycle.
  *
  * The source PDF and the latest ProjectDocument checkpoint are persisted before work is enqueued.
  * All projects share [GLOBAL_QUEUE_NAME] (APPEND_OR_REPLACE) so multiple jobs execute serially
- * without spiking device RAM or saturating the self-hosted backend simultaneously.
+ * without spiking device RAM by running multiple heavy local jobs simultaneously.
  * A WorkManager retry reloads the document from Room and resumes at the first incomplete stage.
  */
 class DocumentProcessingWorker(
@@ -136,16 +133,11 @@ class DocumentProcessingWorker(
             ?: return Result.failure(workDataOf(KEY_ERROR to "معرّف المشروع غير موجود."))
 
         val database = AppDatabase.getInstance(applicationContext)
-        val preferences = UserPreferencesRepository(applicationContext).prefsFlow.first()
         val networkMonitor = AndroidNetworkMonitor(applicationContext)
         val onDeviceRepo = OnDeviceDocumentAiRepository(applicationContext)
-        val backendRepo = BackendDocumentAiRepository(
-            baseUrlProvider = { preferences.backendBaseUrl },
-            apiTokenProvider = { preferences.backendApiToken }
-        )
-        val useOnDevice = onDeviceRepo.isLiveAiConnected || !backendRepo.isLiveAiConnected
-        val aiRepository = if (useOnDevice) onDeviceRepo else backendRepo
-        val repository = ProjectRepository(applicationContext, database.projectDao(), aiRepository)
+        // The Android worker is intentionally local-only. A missing model must produce a
+        // durable, user-visible failure rather than silently switching to a network backend.
+        val repository = ProjectRepository(applicationContext, database.projectDao(), onDeviceRepo)
         val document: ProjectDocument = repository.loadDocument(projectId)
             ?: run {
                 networkMonitor.dispose()

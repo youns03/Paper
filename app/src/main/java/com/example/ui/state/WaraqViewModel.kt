@@ -105,10 +105,10 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     private val repo = ProjectRepository(application, db.projectDao(), onDeviceAiRepo)
 
     val isLiveAiConnected: Boolean
-        get() = onDeviceAiRepo.isLiveAiConnected || backendAiRepo.isLiveAiConnected
+        get() = onDeviceAiRepo.isLiveAiConnected
 
     val aiStatusNotice: String
-        get() = if (onDeviceAiRepo.isLiveAiConnected) onDeviceAiRepo.statusNotice else backendAiRepo.statusNotice
+        get() = onDeviceAiRepo.statusNotice
 
     private val _modelStatuses = MutableStateFlow<List<InstalledModelStatus>>(emptyList())
     val modelStatuses: StateFlow<List<InstalledModelStatus>> = _modelStatuses.asStateFlow()
@@ -449,12 +449,6 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         wm.cancelUniqueWork(DocumentProcessingWorker.uniqueWorkName(doc.id))
         _isProcessing.value = false
         viewModelScope.launch {
-            // Only explicit user pause/cancel touches the server job; disconnecting/closing never does.
-            doc.backendJobId?.takeIf { it.isNotBlank() }?.let { serverJobId ->
-                withContext(Dispatchers.IO) {
-                    backendAiRepo.pauseServerJob(serverJobId)
-                }
-            }
             val paused = doc.copy(
                 stages = doc.stages.map { state ->
                     if (state.status == com.example.domain.model.StageStatus.RUNNING) {
@@ -528,13 +522,9 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     .setConstraints(
                         Constraints.Builder()
-                            .setRequiredNetworkType(
-                                if (onDeviceAiRepo.isLiveAiConnected || !backendAiRepo.isLiveAiConnected) {
-                                    NetworkType.NOT_REQUIRED
-                                } else {
-                                    NetworkType.CONNECTED
-                                }
-                            )
+                            // All core processing runs on-device and must remain runnable
+                            // in airplane mode. Missing models fail durably in the worker.
+                            .setRequiredNetworkType(NetworkType.NOT_REQUIRED)
                             .build()
                     )
                     .addTag(DocumentProcessingWorker.TAG)
@@ -976,7 +966,7 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         protectedTermsCsv: String
     ) {
         if (!isLiveAiConnected) {
-            _bannerMessage.value = backendAiRepo.statusNotice
+                _bannerMessage.value = onDeviceAiRepo.statusNotice
             return
         }
         viewModelScope.launch {
