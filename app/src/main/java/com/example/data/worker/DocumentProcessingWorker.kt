@@ -19,8 +19,10 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.example.MainActivity
+import com.example.core.prefs.OcrProviderMode
 import com.example.core.prefs.UserPreferencesRepository
 import com.example.data.ai.AndroidNetworkMonitor
+import com.example.data.ai.BackendDocumentAiRepository
 import com.example.data.ai.GeminiDocumentAiRepository
 import com.example.data.ai.GeminiNetworkPolicy
 import com.example.data.local.AppDatabase
@@ -127,7 +129,10 @@ class DocumentProcessingWorker(
                 "http 500",
                 "http 502",
                 "http 503",
-                "http 504"
+                "http 504",
+                "تعذّر الاتصال بخادم paper",
+                "حدث خطأ شبكي أثناء",
+                "انتهت مهلة انتظار اكتمال التحليل على الخادم"
             )
             return transient.any { normalized.contains(it) }
         }
@@ -140,12 +145,19 @@ class DocumentProcessingWorker(
         val database = AppDatabase.getInstance(applicationContext)
         val preferences = UserPreferencesRepository(applicationContext).prefsFlow.first()
         val networkMonitor = AndroidNetworkMonitor(applicationContext)
-        val aiRepository = GeminiDocumentAiRepository(
-            apiKeyProvider = { preferences.geminiApiKey },
-            modelProvider = { preferences.geminiModel },
-            freeTierModeProvider = { preferences.geminiFreeTierMode },
-            isNetworkAvailable = { networkMonitor.isCurrentlyOnline() }
-        )
+        val aiRepository = if (preferences.ocrProviderMode == OcrProviderMode.SELF_HOSTED_BACKEND) {
+            BackendDocumentAiRepository(
+                baseUrlProvider = { preferences.backendBaseUrl },
+                apiTokenProvider = { preferences.backendApiToken }
+            )
+        } else {
+            GeminiDocumentAiRepository(
+                apiKeyProvider = { preferences.geminiApiKey },
+                modelProvider = { preferences.geminiModel },
+                freeTierModeProvider = { preferences.geminiFreeTierMode },
+                isNetworkAvailable = { networkMonitor.isCurrentlyOnline() }
+            )
+        }
         val repository = ProjectRepository(applicationContext, database.projectDao(), aiRepository)
         val document: ProjectDocument = repository.loadDocument(projectId)
             ?: run {

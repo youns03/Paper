@@ -1,0 +1,14 @@
+# Optional heavy OCR dependencies for self-hosted PaddleOCR / PP-StructureV3 deployment.
+# Do NOT merge into requirements.txt so lightweight API builds and CI stay fast.
+#
+# Install CPU flavor on Linux x86_64:
+#   pip install -r requirements-ocr-paddle.txt
+#
+# For NVIDIA GPU hosts, install the matching CUDA build of paddlepaddle-gpu from
+# PaddlePaddle's official index instead of CPU `paddlepaddle`, then install `paddleocr`.
+# Exact wheel versions depend on your CUDA driver and Python version — verify before production.
+-r requirements.txt
+numpy>=1.26,<3.0
+opencv-python-headless>=4.9,<5.0
+paddlepaddle>=3.0,<4.0
+paddleocr>=3.0,<4.0

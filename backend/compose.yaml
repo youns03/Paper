@@ -13,6 +13,10 @@ services:
       PAPER_MAX_ENHANCED_UPLOAD_BYTES: ${PAPER_MAX_ENHANCED_UPLOAD_BYTES:-262144000}
       PAPER_MAX_PAGES: ${PAPER_MAX_PAGES:-500}
       PAPER_OCR_LANGUAGES: ara
+      PAPER_OCR_ENGINE: ${PAPER_OCR_ENGINE:-auto}
+      PAPER_FALLBACK_ENGINE: ${PAPER_FALLBACK_ENGINE:-none}
+      PAPER_OCR_CONFIDENCE_THRESHOLD: ${PAPER_OCR_CONFIDENCE_THRESHOLD:-0.80}
+      PAPER_OCR_TARGET_DPI: ${PAPER_OCR_TARGET_DPI:-250}
     ports:
       - "${PAPER_BIND_HOST:-127.0.0.1}:${PAPER_PORT:-8000}:8000"
     volumes:
@@ -36,5 +40,50 @@ services:
       start_period: 20s
       retries: 3
 
+  paper-api-paddle:
+    profiles: ["paddle"]
+    build:
+      context: .
+      dockerfile: Dockerfile.paddle
+      args:
+        PADDLE_FLAVOR: ${PADDLE_FLAVOR:-cpu}
+    init: true
+    restart: unless-stopped
+    environment:
+      PAPER_API_TOKEN: ${PAPER_API_TOKEN:?Set PAPER_API_TOKEN in the environment}
+      PAPER_REQUIRE_AUTH: "1"
+      PAPER_DATA_DIR: /var/lib/paper
+      PAPER_MODEL_DIR: /var/lib/paper/models
+      PAPER_MAX_UPLOAD_BYTES: ${PAPER_MAX_UPLOAD_BYTES:-262144000}
+      PAPER_MAX_ENHANCED_UPLOAD_BYTES: ${PAPER_MAX_ENHANCED_UPLOAD_BYTES:-262144000}
+      PAPER_MAX_PAGES: ${PAPER_MAX_PAGES:-500}
+      PAPER_OCR_LANGUAGES: ara
+      PAPER_OCR_ENGINE: ${PAPER_OCR_ENGINE:-paddle}
+      PAPER_FALLBACK_ENGINE: ${PAPER_FALLBACK_ENGINE:-none}
+      PAPER_OCR_CONFIDENCE_THRESHOLD: ${PAPER_OCR_CONFIDENCE_THRESHOLD:-0.80}
+      PAPER_OCR_TARGET_DPI: ${PAPER_OCR_TARGET_DPI:-250}
+    ports:
+      - "${PAPER_BIND_HOST:-127.0.0.1}:${PAPER_PORT:-8000}:8000"
+    volumes:
+      - paper_data:/var/lib/paper
+      - paper_models:/var/lib/paper/models
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3).read()"
+      interval: 30s
+      timeout: 5s
+      start_period: 40s
+      retries: 3
+
 volumes:
   paper_data:
+  paper_models:

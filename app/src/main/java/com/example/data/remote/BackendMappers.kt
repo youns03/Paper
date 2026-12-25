@@ -52,7 +52,7 @@ object BackendMappers {
 
     fun toPageType(source: String): PageType = when (source.lowercase()) {
         "digital_pdf_text" -> PageType.DIGITAL_TEXT
-        "tesseract_ocr" -> PageType.SCANNED_IMAGE
+        "tesseract_ocr", "paddleocr_pp_structure_v3", "surya_ocr" -> PageType.SCANNED_IMAGE
         else -> PageType.MIXED
     }
 
@@ -64,18 +64,52 @@ object BackendMappers {
         } else {
             TextDirection.AUTO
         }
-        val type = toBlockType(block.type)
+        val isUnknownRegion = block.type.equals("unknown_region", ignoreCase = true)
+        val type = if (isUnknownRegion) BlockType.PARAGRAPH else toBlockType(block.type)
         val fontSize = when (type) {
             BlockType.HEADING_1 -> 20f
             BlockType.HEADING_2 -> 16f
             BlockType.HEADING_3 -> 14f
             else -> 13.5f
         }
+        val displayText = if (isUnknownRegion) {
+            val warningLabel = block.warnings.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "تحتاج مراجعة"
+            val raw = block.text.trim()
+            if (raw.isNotEmpty()) "[منطقة غير مؤكدة: $warningLabel] $raw"
+            else "[منطقة غير مؤكدة: $warningLabel]"
+        } else {
+            block.text
+        }
+        val resolvedTableData = when {
+            block.tableData != null -> TableData(
+                rows = block.tableData.rows,
+                hasHeaderRow = block.tableData.hasHeaderRow,
+                isRtl = block.tableData.isRtl
+            )
+            block.tableV2 != null -> TableData(
+                rows = block.tableV2.rows,
+                hasHeaderRow = block.tableV2.hasHeaderRow,
+                isRtl = block.tableV2.isRtl
+            )
+            else -> null
+        }
+        val sourceProvenance = buildString {
+            append(block.source.ifBlank { "backend" })
+            if (block.engineVersion.isNotBlank()) {
+                append(":")
+                append(block.engineVersion)
+            }
+            if (block.warnings.isNotEmpty()) {
+                append(" [")
+                append(block.warnings.joinToString(","))
+                append("]")
+            }
+        }
         return DocumentBlock(
             id = block.id.ifBlank { java.util.UUID.randomUUID().toString() },
             type = type,
-            text = block.text,
-            originalText = block.originalText.ifBlank { block.text },
+            text = displayText,
+            originalText = block.originalText.ifBlank { displayText },
             language = block.language.ifBlank { "und" },
             confidence = block.confidence.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f,
             readingOrder = block.readingOrder,
@@ -86,21 +120,17 @@ object BackendMappers {
                 alignment = BlockAlignment.START,
                 direction = direction
             ),
-            tableData = block.tableData?.let { table ->
-                TableData(
-                    rows = table.rows,
-                    hasHeaderRow = table.hasHeaderRow,
-                    isRtl = table.isRtl
-                )
-            },
-            sourceNote = block.source.ifBlank { "backend" }
+            tableData = resolvedTableData,
+            sourceNote = sourceProvenance
         )
     }
 
-    fun toDocumentBlocks(page: BackendPage): List<DocumentBlock> =
-        page.blocks
+    fun toDocumentBlocks(page: BackendPage): List<DocumentBlock> {
+        val rawItems = if (page.elements.isNotEmpty()) page.elements else page.blocks
+        return rawItems
             .sortedBy { it.readingOrder }
             .map { toDocumentBlock(it) }
+    }
 
     fun averageConfidence(blocks: List<DocumentBlock>): Float =
         if (blocks.isEmpty()) 0f else blocks.map { it.confidence }.average().toFloat()
@@ -118,7 +148,7 @@ object BackendMappers {
     }
 
     fun detectedAppLanguages(pages: List<BackendPage>): List<String> =
-        pages.flatMap { it.blocks }
+        pages.flatMap { page -> if (page.elements.isNotEmpty()) page.elements else page.blocks }
             .mapNotNull { toAppLanguageCode(it.language) }
             .distinct()
 }

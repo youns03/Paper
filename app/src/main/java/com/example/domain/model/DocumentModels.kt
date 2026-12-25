@@ -238,7 +238,9 @@ data class ProjectDocument(
     val pages: List<DocumentPage> = emptyList(),
     val stages: List<ProcessingStageState> = defaultStages(),
     val isPlaceholderAiUsed: Boolean = false,
-    val metrics: PipelineMetrics? = null
+    val metrics: PipelineMetrics? = null,
+    val backendDocumentId: String? = null,
+    val backendJobId: String? = null
 )
 
 fun defaultStages(): List<ProcessingStageState> = StageId.entries.map {

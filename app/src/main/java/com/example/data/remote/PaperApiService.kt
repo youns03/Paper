@@ -37,6 +37,10 @@ interface PaperApiService {
     @GET("v1/session")
     suspend fun session(): BackendSession
 
+    /** Protected probe listing available self-hosted OCR engines and hardware mode. */
+    @GET("v1/engines")
+    suspend fun getEngines(): BackendEnginesStatus
+
     @Multipart
     @POST("v1/documents")
     suspend fun uploadDocument(
@@ -59,21 +63,30 @@ interface PaperApiService {
         @Query("languages") languages: String = "ara,fra,eng"
     ): BackendJob
 
+    @POST("v1/jobs/{jobId}/pause")
+    suspend fun pauseJob(@Path("jobId") jobId: String): BackendJob
+
+    @POST("v1/jobs/{jobId}/resume")
+    suspend fun resumeJob(@Path("jobId") jobId: String): BackendJob
+
     @GET("v1/documents/{documentId}/structure")
     suspend fun getStructure(
-        @Path("documentId") documentId: String
+        @Path("documentId") documentId: String,
+        @Query("schema") schema: String = "1"
     ): BackendStructure
 
     /** Small manifest for large PDFs; page payloads are fetched independently. */
     @GET("v1/documents/{documentId}/structure/manifest")
     suspend fun getStructureManifest(
-        @Path("documentId") documentId: String
+        @Path("documentId") documentId: String,
+        @Query("schema") schema: String = "1"
     ): BackendStructure
 
     @GET("v1/documents/{documentId}/pages/{pageIndex}")
     suspend fun getStructurePage(
         @Path("documentId") documentId: String,
-        @Path("pageIndex") pageIndex: Int
+        @Path("pageIndex") pageIndex: Int,
+        @Query("schema") schema: String = "1"
     ): BackendPage
 
     @POST("v1/jobs/{jobId}/cancel")

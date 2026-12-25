@@ -16,10 +16,26 @@ from typing import Any, Iterator
 
 import pdfplumber
 import pypdfium2 as pdfium
-import pytesseract
 from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
-from fastapi.responses import JSONResponse
-from PIL import Image, ImageFile, ImageOps
+from fastapi.responses import JSONResponse, PlainTextResponse
+from PIL import Image, ImageFile
+
+from .document_intelligence import (
+    SCHEMA_VERSION_V1,
+    SCHEMA_VERSION_V2,
+    SUPPORTED_OCR_LANGUAGES,
+    TableNormalizer,
+    build_schema_v2_page,
+    contains_arabic,
+    detect_direction,
+    detect_language,
+    strip_page_to_schema_v1,
+    table_element_or_unknown,
+    upgrade_page_to_schema_v2,
+)
+from .ocr_engine import OcrDispatcher
+from .preprocessing import compute_render_scale
+from .reconstruction import reconstruct_html, reconstruct_json, reconstruct_markdown
 
 MAX_UPLOAD_BYTES = int(os.getenv("PAPER_MAX_UPLOAD_BYTES", 250 * 1024 * 1024))
 MAX_ENHANCED_UPLOAD_BYTES = int(
@@ -27,10 +43,12 @@ MAX_ENHANCED_UPLOAD_BYTES = int(
 )
 MAX_PAGES = int(os.getenv("PAPER_MAX_PAGES", "500"))
 OCR_LANGUAGES = os.getenv("PAPER_OCR_LANGUAGES", "ara")
+TARGET_DPI = int(os.getenv("PAPER_OCR_TARGET_DPI", "250"))
 SUPPORTED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
-SUPPORTED_OCR_LANGUAGES = {"ara", "fra", "eng"}
 Image.MAX_IMAGE_PIXELS = 100_000_000
 ImageFile.LOAD_TRUNCATED_IMAGES = False
+
+OCR_DISPATCHER = OcrDispatcher()
 
 
 def utc_now() -> str:
@@ -105,6 +123,15 @@ class Store:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)").fetchall()}
             if "languages" not in columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN languages TEXT NOT NULL DEFAULT 'ara'")
+            page_columns = {row["name"] for row in db.execute("PRAGMA table_info(job_pages)").fetchall()}
+            for col_name, col_def in (
+                ("engine", "TEXT"),
+                ("model", "TEXT"),
+                ("preprocessing_profile", "TEXT"),
+                ("confidence_avg", "REAL"),
+            ):
+                if col_name not in page_columns:
+                    db.execute(f"ALTER TABLE job_pages ADD COLUMN {col_name} {col_def}")
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -328,15 +355,24 @@ class Store:
         status: str,
         result: dict[str, Any] | None = None,
         error: str | None = None,
+        engine: str | None = None,
+        model: str | None = None,
+        preprocessing_profile: str | None = None,
+        confidence_avg: float | None = None,
     ) -> None:
         with self.connect() as db:
             db.execute(
                 "UPDATE job_pages SET status = ?, result_json = ?, error = ?, "
+                "engine = ?, model = ?, preprocessing_profile = ?, confidence_avg = ?, "
                 "attempt = attempt + 1, updated_at = ? WHERE job_id = ? AND page_index = ?",
                 (
                     status,
                     json.dumps(result, ensure_ascii=False) if result is not None else None,
                     error,
+                    engine,
+                    model,
+                    preprocessing_profile,
+                    confidence_avg,
                     utc_now(),
                     job_id,
                     page_index,
@@ -468,41 +504,8 @@ class Store:
         return document
 
 
-def contains_arabic(text: str) -> bool:
-    return any(
-        (0x0600 <= code <= 0x06FF)
-        or (0x0750 <= code <= 0x077F)
-        or (0x08A0 <= code <= 0x08FF)
-        or (0xFB50 <= code <= 0xFDFF)
-        or (0xFE70 <= code <= 0xFEFF)
-        for char in text
-        for code in (ord(char),)
-    )
-
-
-def detect_language(text: str, requested: list[str]) -> str:
-    if contains_arabic(text):
-        return "ar"
-    if any(char in "àâçéèêëîïôùûüÿœæÀÂÇÉÈÊËÎÏÔÙÛÜŸŒÆ" for char in text):
-        return "fr"
-    selected = set(requested)
-    if selected.intersection({"fra", "fr"}) and not selected.intersection({"eng", "en"}):
-        return "fr"
-    if selected.intersection({"eng", "en"}) and not selected.intersection({"fra", "fr"}):
-        return "en"
-    return "und"
-
-
- 
-def detect_direction(text: str) -> str:
-    """Use the first strong Unicode bidi character, not merely Arabic presence."""
-    for character in text:
-        bidi = unicodedata.bidirectional(character)
-        if bidi in {"R", "AL"}:
-            return "rtl"
-        if bidi == "L":
-            return "ltr"
-    return "ltr"
+# Arabic/BiDi helpers (contains_arabic, detect_language, detect_direction)
+# are imported from .document_intelligence to avoid duplication.
 
 def _bbox_intersection_ratio(
     first: tuple[float, float, float, float],
@@ -549,37 +552,20 @@ def table_blocks_from_pdf_page(
     blocks: list[dict[str, Any]] = []
     for table in tables:
         extracted = table.extract()
-        rows = [
-            [str(cell or "").strip() for cell in row]
-            for row in extracted
-        ]
-        while rows and not any(cell for cell in rows[-1]):
-            rows.pop()
-        if not rows or not any(cell for row in rows for cell in row):
+        normalized = TableNormalizer.from_rows(extracted, confidence=1.0)
+        if normalized is None:
             continue
-
         x0, top, x1, bottom = (float(value) for value in table.bbox)
-        all_text = " ".join(cell for row in rows for cell in row if cell)
-        is_rtl = contains_arabic(all_text)
         blocks.append(
-            {
-                "id": str(uuid.uuid4()),
-                "page_index": page_index,
-                "type": "table",
-                "text": "",
-                "original_text": "",
-                "language": detect_language(all_text, requested),
-                "direction": "rtl" if is_rtl else "ltr",
-                "confidence": 1.0,
-                "reading_order": 0,
-                "bbox": [x0 / width, top / height, x1 / width, bottom / height],
-                "source": "digital_pdf_table",
-                "table_data": {
-                    "rows": rows,
-                    "has_header_row": len(rows) > 1,
-                    "is_rtl": is_rtl,
-                },
-            }
+            table_element_or_unknown(
+                normalized,
+                page_index=page_index,
+                bbox=[x0 / width, top / height, x1 / width, bottom / height],
+                requested=requested,
+                source="digital_pdf_table",
+                engine_version="pdfplumber-digital-v1",
+                confidence=1.0,
+            )
         )
     return blocks
 
@@ -685,75 +671,9 @@ def load_enhanced_page_image(path: str | Path) -> Image.Image:
 
 
 def ocr_image(image: Image.Image, page_index: int, requested: list[str]) -> list[dict[str, Any]]:
-    languages = "+".join(requested) if requested else OCR_LANGUAGES
-    try:
-        # OCR is more stable on normalized luminance than on colored scans.
-        # Autocontrast is intentionally mild: it improves faded scans without
-        # applying a destructive hard threshold that can erase Arabic dots/diacritics.
-        normalized_image = ImageOps.autocontrast(
-            ImageOps.grayscale(image.convert("RGB")),
-            cutoff=1,
-        )
-        data = pytesseract.image_to_data(
-            normalized_image,
-            lang=languages,
-            config="--oem 1 --psm 3",
-            output_type=pytesseract.Output.DICT,
-        )
-    except pytesseract.TesseractNotFoundError as exc:
-        raise RuntimeError("Tesseract OCR is not installed; use the provided Docker image.") from exc
-    except pytesseract.TesseractError as exc:
-        raise RuntimeError(f"Tesseract could not run for language set '{languages}': {exc}") from exc
-
-    width, height = image.size
-    lines: dict[tuple[int, int, int], list[tuple[str, float, int, int, int, int]]] = {}
-    for i, word in enumerate(data.get("text", [])):
-        word = word.strip()
-        try:
-            confidence = float(data["conf"][i])
-        except (ValueError, TypeError, KeyError):
-            continue
-        if not word or confidence < 0:
-            continue
-        key = (int(data["block_num"][i]), int(data["par_num"][i]), int(data["line_num"][i]))
-        lines.setdefault(key, []).append(
-            (
-                word,
-                confidence,
-                int(data["left"][i]),
-                int(data["top"][i]),
-                int(data["width"][i]),
-                int(data["height"][i]),
-            )
-        )
-
-    blocks = []
-    for words in lines.values():
-        text = unicodedata.normalize("NFC", " ".join(item[0] for item in words)).strip()
-        if not text:
-            continue
-        x0 = min(item[2] for item in words)
-        y0 = min(item[3] for item in words)
-        x1 = max(item[2] + item[4] for item in words)
-        y1 = max(item[3] + item[5] for item in words)
-        confidence = sum(item[1] for item in words) / len(words) / 100
-        language = detect_language(text, requested)
-        blocks.append(
-            {
-                "id": str(uuid.uuid4()),
-                "page_index": page_index,
-                "type": "paragraph",
-                "text": text,
-                "original_text": text,
-                "language": language,
-                "direction": detect_direction(text),
-                "confidence": round(confidence, 4),
-                "reading_order": len(blocks),
-                "bbox": [x0 / width, y0 / height, x1 / width, y1 / height],
-                "source": "tesseract_ocr",
-            }
-        )
-    return blocks
+    """Run the configured OCR dispatcher and return Schema v2-compatible elements."""
+    analysis = OCR_DISPATCHER.analyze_page(image, page_index, requested)
+    return analysis.elements
 
 
 def analyze_document(store: Store, document_id: str, job_id: str, requested_languages: list[str]) -> None:
@@ -824,43 +744,84 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                                     except Exception:
                                         image = None
                                 if image is None:
-                                    image = render_pdf_page(render_pdf, index, scale=2.0)
+                                    scale = compute_render_scale(width, height, target_dpi=TARGET_DPI)
+                                    image = render_pdf_page(render_pdf, index, scale=scale)
                                 try:
-                                    text_blocks = ocr_image(image, index, requested_languages)
+                                    analysis = OCR_DISPATCHER.analyze_page(
+                                        image, index, requested_languages
+                                    )
                                 finally:
                                     image.close()
-                                page_source = "tesseract_ocr"
+                                page_result = build_schema_v2_page(
+                                    page_index=index,
+                                    width=width,
+                                    height=height,
+                                    elements=analysis.elements,
+                                    source=analysis.source,
+                                    engine=analysis.engine,
+                                    engine_version=analysis.engine_version,
+                                    preprocessing_profile=analysis.preprocessing_profile,
+                                    rotation=analysis.rotation,
+                                    warnings=analysis.warnings,
+                                )
+                                page_engine = analysis.engine
+                                page_model = analysis.engine_version
+                                page_profile = str(analysis.preprocessing_profile.get("name") or "")
+                                page_conf = analysis.confidence_avg
                             else:
                                 page_source = (
                                     "digital_pdf_table"
                                     if has_native_table and non_table_characters == 0
                                     else "digital_pdf_text"
                                 )
-                            page_result = {
-                                "id": str(uuid.uuid4()),
-                                "page_index": index,
-                                "width": width,
-                                "height": height,
-                                "source": page_source,
-                                "blocks": text_blocks,
-                                "error": None,
-                            }
-                            store.save_page_result(job_id, index, status="completed", result=page_result)
-                        except Exception as page_error:
-                            page_result = {
-                                "id": str(uuid.uuid4()),
-                                "page_index": index,
-                                "width": float(page.width),
-                                "height": float(page.height),
-                                "source": "unprocessed",
-                                "blocks": [],
-                                "error": str(page_error),
-                            }
+                                page_result = build_schema_v2_page(
+                                    page_index=index,
+                                    width=width,
+                                    height=height,
+                                    elements=text_blocks,
+                                    source=page_source,
+                                    engine="pdfplumber",
+                                    engine_version="pdfplumber-digital-v1",
+                                    preprocessing_profile={"name": "digital_vector"},
+                                )
+                                page_engine = "pdfplumber"
+                                page_model = "pdfplumber-digital-v1"
+                                page_profile = "digital_vector"
+                                page_conf = float(page_result.get("confidence_avg") or 1.0)
                             store.save_page_result(
-                                job_id, index, status="failed", result=page_result, error=str(page_error)
+                                job_id,
+                                index,
+                                status="completed",
+                                result=page_result,
+                                engine=page_engine,
+                                model=page_model,
+                                preprocessing_profile=page_profile,
+                                confidence_avg=page_conf,
+                            )
+                        except Exception as page_error:
+                            page_result = build_schema_v2_page(
+                                page_index=index,
+                                width=float(page.width),
+                                height=float(page.height),
+                                elements=[],
+                                source="unprocessed",
+                                engine="none",
+                                engine_version="none",
+                                error=str(page_error),
+                            )
+                            store.save_page_result(
+                                job_id,
+                                index,
+                                status="failed",
+                                result=page_result,
+                                error=str(page_error),
+                                engine="none",
+                                model="none",
+                                preprocessing_profile=None,
+                                confidence_avg=0.0,
                             )
                         if inline_pages is not None:
-                            inline_pages.append(page_result)
+                            inline_pages.append(strip_page_to_schema_v1(page_result))
                         store.update_job(
                             job_id,
                             status="running",
@@ -892,21 +853,33 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                         image = original_image.convert("RGB")
                 try:
                     width, height = image.size
-                    blocks = ocr_image(image, 0, requested_languages)
+                    analysis = OCR_DISPATCHER.analyze_page(image, 0, requested_languages)
                 finally:
                     image.close()
-                page_result = {
-                    "id": str(uuid.uuid4()),
-                    "page_index": 0,
-                    "width": width,
-                    "height": height,
-                    "source": "tesseract_ocr",
-                    "blocks": blocks,
-                    "error": None,
-                }
-                store.save_page_result(job_id, 0, status="completed", result=page_result)
+                page_result = build_schema_v2_page(
+                    page_index=0,
+                    width=width,
+                    height=height,
+                    elements=analysis.elements,
+                    source=analysis.source,
+                    engine=analysis.engine,
+                    engine_version=analysis.engine_version,
+                    preprocessing_profile=analysis.preprocessing_profile,
+                    rotation=analysis.rotation,
+                    warnings=analysis.warnings,
+                )
+                store.save_page_result(
+                    job_id,
+                    0,
+                    status="completed",
+                    result=page_result,
+                    engine=analysis.engine,
+                    model=analysis.engine_version,
+                    preprocessing_profile=str(analysis.preprocessing_profile.get("name") or ""),
+                    confidence_avg=analysis.confidence_avg,
+                )
             if inline_pages is not None:
-                inline_pages.append(page_result)
+                inline_pages.append(strip_page_to_schema_v1(page_result))
             store.update_job(job_id, status="running", progress=0.95, stage="page:1/1")
 
         if store.is_job_cancelled(job_id):
@@ -1020,13 +993,23 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         return {"status": "ok", "service": "paper-document-api"}
 
     @app.get("/ready")
-    def ready() -> dict[str, str]:
+    def ready() -> dict[str, Any]:
         try:
             with app.state.store.connect() as db:
                 db.execute("SELECT 1").fetchone()
         except sqlite3.Error as exc:
             raise HTTPException(status_code=503, detail="Database is not ready.") from exc
-        return {"status": "ready", "database": "ok"}
+        engine_status = OCR_DISPATCHER.status_report()
+        return {
+            "status": "ready",
+            "database": "ok",
+            "ocr_engine": engine_status["active_primary"],
+            "ready_for_scanned_ocr": engine_status["ready_for_scanned_ocr"],
+        }
+
+    @app.get("/engines")
+    def engines() -> dict[str, Any]:
+        return OCR_DISPATCHER.status_report()
 
     @app.get("/session")
     def session() -> dict[str, bool]:
@@ -1270,19 +1253,20 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         return app.state.store.get_job(job_id) or job
 
     @app.get("/documents/{document_id}/structure/manifest")
-    def get_structure_manifest(document_id: str) -> dict[str, Any]:
+    def get_structure_manifest(document_id: str, schema: str = "1") -> dict[str, Any]:
         document = app.state.store.get_document(document_id)
         if document is None:
             raise HTTPException(status_code=404, detail="Document not found.")
         if not document["structure_json"]:
             raise HTTPException(status_code=409, detail="Document has not been analyzed yet.")
         structure = json.loads(document["structure_json"])
+        structure["schema_version"] = SCHEMA_VERSION_V2 if str(schema) == "2" else SCHEMA_VERSION_V1
         structure["pages"] = []
         structure["pages_paged"] = True
         return structure
 
     @app.get("/documents/{document_id}/pages/{page_index}")
-    def get_structure_page(document_id: str, page_index: int) -> dict[str, Any]:
+    def get_structure_page(document_id: str, page_index: int, schema: str = "1") -> dict[str, Any]:
         document = app.state.store.get_document(document_id)
         if document is None:
             raise HTTPException(status_code=404, detail="Document not found.")
@@ -1300,10 +1284,12 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             found = checkpoint.get("result") if checkpoint else None
         if found is None:
             raise HTTPException(status_code=404, detail="Page result not found.")
-        return found
+        if str(schema) == "2":
+            return upgrade_page_to_schema_v2(found)
+        return strip_page_to_schema_v1(found)
 
     @app.get("/documents/{document_id}/structure")
-    def get_structure(document_id: str) -> dict[str, Any]:
+    def get_structure(document_id: str, schema: str = "1") -> dict[str, Any]:
         document = app.state.store.get_document(document_id)
         if document is None:
             raise HTTPException(status_code=404, detail="Document not found.")
@@ -1311,12 +1297,54 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail="Document has not been analyzed yet.")
         structure = json.loads(document["structure_json"])
         if structure.get("pages_paged") and structure.get("job_id"):
-            structure["pages"] = [
+            raw_pages = [
                 (app.state.store.get_page_result(structure["job_id"], index) or {}).get("result")
                 for index in range(int(structure["page_count"]))
             ]
-            structure["pages"] = [page for page in structure["pages"] if page is not None]
+            pages = [page for page in raw_pages if page is not None]
+        else:
+            pages = structure.get("pages") or []
+        if str(schema) == "2":
+            structure["schema_version"] = SCHEMA_VERSION_V2
+            structure["pages"] = [upgrade_page_to_schema_v2(p) for p in pages]
+        else:
+            structure["schema_version"] = SCHEMA_VERSION_V1
+            structure["pages"] = [strip_page_to_schema_v1(p) for p in pages]
         return structure
+
+    @app.get("/documents/{document_id}/export")
+    def export_document(document_id: str, format: str = "html") -> Response:
+        document = app.state.store.get_document(document_id)
+        if document is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        if not document["structure_json"]:
+            raise HTTPException(status_code=409, detail="Document has not been analyzed yet.")
+        structure = json.loads(document["structure_json"])
+        if structure.get("pages_paged") and structure.get("job_id"):
+            raw_pages = [
+                (app.state.store.get_page_result(structure["job_id"], index) or {}).get("result")
+                for index in range(int(structure["page_count"]))
+            ]
+            pages = [page for page in raw_pages if page is not None]
+        else:
+            pages = structure.get("pages") or []
+        fmt = format.strip().lower()
+        if fmt == "html":
+            return Response(
+                content=reconstruct_html(document, pages),
+                media_type="text/html; charset=utf-8",
+            )
+        if fmt in {"md", "markdown"}:
+            return PlainTextResponse(
+                content=reconstruct_markdown(document, pages),
+                media_type="text/markdown; charset=utf-8",
+            )
+        if fmt == "json":
+            return Response(
+                content=reconstruct_json(document, pages),
+                media_type="application/json; charset=utf-8",
+            )
+        raise HTTPException(status_code=422, detail="Supported export formats: html, md, json.")
 
     @app.put("/documents/{document_id}/structure")
     def update_structure(document_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1367,6 +1395,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     # remain available so existing builds do not break during migration.
     versioned_routes = [
         ("/v1/session", session, ["GET"], 200),
+        ("/v1/engines", engines, ["GET"], 200),
         ("/v1/documents", list_documents, ["GET"], 200),
         ("/v1/documents", upload_document, ["POST"], 201),
         ("/v1/documents/{document_id}", get_document, ["GET"], 200),
@@ -1380,6 +1409,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         ("/v1/documents/{document_id}/structure", update_structure, ["PUT"], 200),
         ("/v1/documents/{document_id}/structure/manifest", get_structure_manifest, ["GET"], 200),
         ("/v1/documents/{document_id}/pages/{page_index}", get_structure_page, ["GET"], 200),
+        ("/v1/documents/{document_id}/export", export_document, ["GET"], 200),
         ("/v1/documents/{document_id}", delete_document, ["DELETE"], 204),
     ]
     for path, endpoint, methods, status_code in versioned_routes:

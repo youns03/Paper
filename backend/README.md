@@ -41,19 +41,36 @@ docker run --rm -p 8000:8000 \
   -v "$PWD/data:/var/lib/paper" paper-document-api
 ```
 
+### Optional PaddleOCR / PP-StructureV3 profile (self-hosted layout + tables + Arabic OCR)
+
+For production Arabic layout and table extraction, deploy the optional `paddle` profile on a Linux server (CPU works for light testing, GPU strongly recommended for 100–200 page PDFs):
+
+```bash
+# CPU profile:
+docker compose --profile paddle up -d --build paper-api-paddle
+```
+
+Models are stored on the persistent `paper_models` volume (`PAPER_MODEL_DIR=/var/lib/paper/models`). Hardware sizing depends on chosen PP-StructureV3 sub-models, page DPI, and batch size; do not assume 8 GB VRAM is sufficient for concurrent large-document jobs without profiling on your target host.
+
 The host must provide the token securely. The image does not contain a production secret.
 
 ## API outline
 
 - GET /health — public liveness probe.
-- GET /ready — public database readiness probe.
+- GET /ready — public database + active OCR engine readiness probe.
+- GET /v1/engines — protected status report of installed OCR engines, hardware mode (CPU/GPU), and fallback configuration.
 - GET /v1/session — protected probe; returns authenticated=true only when the Bearer token is valid.
 - POST /v1/documents — upload PDF/PNG/JPEG/TIFF, with optional repeated `enhanced_pages` image parts named `page_<index>.png` or `.jpg` from Android preprocessing. Validates magic bytes and file contents; default source-file size limit 250 MiB (PAPER_MAX_UPLOAD_BYTES), enhanced-page-image total limit 250 MiB (PAPER_MAX_ENHANCED_UPLOAD_BYTES), and page limit 500 (PAPER_MAX_PAGES).
 - POST /v1/documents/{id}/analysis-jobs?languages=ara (or ara,fra,eng for mixed-language pages) — stores a queued job in SQLite and returns 202.
 - GET /v1/jobs/{id} — returns status, progress, stage, error, timestamps, and final structure when available.
+- POST /v1/jobs/{id}/pause — cooperatively pauses an active job without discarding completed page checkpoints.
+- POST /v1/jobs/{id}/resume — resumes a paused or cancelled job from its persisted page checkpoints.
 - POST /v1/jobs/{id}/cancel — cooperative cancellation checked between pages.
 - POST /v1/jobs/{id}/retry — queues a failed/partially failed job again. Completed page checkpoints are reused.
-- GET /v1/documents/{id}/structure — retrieves the full versioned structure for compatibility (may be a large response).\n- GET /v1/documents/{id}/structure/manifest — returns document metadata without page payloads.\n- GET /v1/documents/{id}/pages/{page_index} — returns one persisted page; use this for long PDFs.
+- GET /v1/documents/{id}/structure?schema=1|2 — retrieves the versioned structure (`1` default for compatibility; `2` returns `elements[]`, `table_v2.cells[]` with spans, `direction`, `rotation`, `engine_version`, `preprocessing_profile`).
+- GET /v1/documents/{id}/structure/manifest?schema=1|2 — returns document metadata without page payloads.
+- GET /v1/documents/{id}/pages/{page_index}?schema=1|2 — returns one persisted page; use this for long PDFs.
+- GET /v1/documents/{id}/export?format=html|md|json — server-side Document Reconstruction Engine export (XSS-escaped printable RTL HTML with `rowspan`/`colspan` tables, Markdown, or Schema v2 JSON).
 - DELETE /v1/documents/{id} — deletes the document record, jobs, page checkpoints, and stored file.
 
 Legacy non-versioned routes remain for compatibility. Interactive API docs are available at /docs; keep these docs private in production if endpoint discovery is not intended.

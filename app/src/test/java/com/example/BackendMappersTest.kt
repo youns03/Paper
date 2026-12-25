@@ -153,6 +153,107 @@ class BackendMappersTest {
         assertEquals(BlockType.HEADING_1, mapped[0].type)
         assertEquals("A real digital paragraph for extraction 2026.", mapped[0].text)
     }
+
+    @Test
+    fun `schema v2 elements take priority and preserve table_v2 and engine version`() {
+        val page = BackendPage(
+            pageIndex = 0,
+            schemaVersion = "2.0",
+            engine = "paddleocr",
+            engineVersion = "paddleocr-3.0",
+            elements = listOf(
+                BackendBlock(
+                    id = "el-1",
+                    pageIndex = 0,
+                    type = "heading_1",
+                    text = "تقرير المراجعة",
+                    language = "ar",
+                    direction = "rtl",
+                    confidence = 0.96f,
+                    readingOrder = 0,
+                    source = "paddleocr_pp_structure_v3",
+                    engineVersion = "paddleocr-3.0"
+                ),
+                BackendBlock(
+                    id = "el-2",
+                    pageIndex = 0,
+                    type = "table",
+                    direction = "rtl",
+                    confidence = 0.91f,
+                    readingOrder = 1,
+                    source = "paddleocr_pp_structure_v3_table",
+                    engineVersion = "paddleocr-3.0",
+                    tableV2 = com.example.data.remote.BackendTableV2(
+                        rowCount = 2,
+                        columnCount = 2,
+                        hasHeaderRow = true,
+                        isRtl = true,
+                        confidence = 0.91f,
+                        rows = listOf(listOf("البند", "القيمة"), listOf("خادم", "500")),
+                        cells = listOf(
+                            com.example.data.remote.BackendTableCell(0, 0, "البند", 1, 1, true, "rtl", 0.91f)
+                        ),
+                        warnings = listOf("table_has_merged_cells")
+                    )
+                ),
+                BackendBlock(
+                    id = "el-3",
+                    pageIndex = 0,
+                    type = "unknown_region",
+                    text = "بيانات غير واضحة",
+                    language = "ar",
+                    direction = "rtl",
+                    confidence = 0.42f,
+                    readingOrder = 2,
+                    source = "paddleocr_pp_structure_v3",
+                    engineVersion = "paddleocr-3.0",
+                    warnings = listOf("low_confidence_table_preserved_as_unknown_region")
+                )
+            ),
+            blocks = listOf(
+                BackendBlock(id = "legacy", text = "should be shadowed by v2 elements")
+            )
+        )
+        val mapped = BackendMappers.toDocumentBlocks(page)
+        assertEquals(3, mapped.size)
+        assertEquals(BlockType.HEADING_1, mapped[0].type)
+        assertEquals("paddleocr_pp_structure_v3:paddleocr-3.0", mapped[0].sourceNote)
+        assertEquals(BlockType.TABLE, mapped[1].type)
+        assertEquals(listOf(listOf("البند", "القيمة"), listOf("خادم", "500")), mapped[1].tableData?.rows)
+        assertEquals(BlockType.PARAGRAPH, mapped[2].type)
+        assertTrue(mapped[2].text.contains("منطقة غير مؤكدة"))
+        assertTrue(mapped[2].text.contains("بيانات غير واضحة"))
+        assertTrue(mapped[2].sourceNote.contains("low_confidence_table_preserved_as_unknown_region"))
+    }
+
+    @Test
+    fun `moshi parses schema v2 engines status response`() {
+        val json = """
+            {
+              "configured_primary": "auto",
+              "configured_fallback": "none",
+              "active_primary": "paddleocr",
+              "active_fallback": null,
+              "ready_for_scanned_ocr": true,
+              "gpu_available": false,
+              "engines": {
+                "paddleocr": {
+                  "name": "paddleocr",
+                  "version": "paddleocr-3.0",
+                  "available": true,
+                  "supports_layout": true,
+                  "supports_tables": true,
+                  "hardware": "cpu"
+                }
+              }
+            }
+        """.trimIndent()
+        val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+        val status = moshi.adapter(com.example.data.remote.BackendEnginesStatus::class.java).fromJson(json)
+        assertEquals("paddleocr", status?.activePrimary)
+        assertTrue(status?.readyForScannedOcr == true)
+        assertTrue(status?.engines?.get("paddleocr")?.supportsTables == true)
+    }
 }
 
 class BackendBaseUrlTest {

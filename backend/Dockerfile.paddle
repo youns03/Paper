@@ -1,0 +1,46 @@
+FROM python:3.11-slim
+
+ARG PADDLE_FLAVOR=cpu
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PAPER_DATA_DIR=/var/lib/paper \
+    PAPER_MODEL_DIR=/var/lib/paper/models \
+    PAPER_OCR_ENGINE=paddle \
+    PAPER_FALLBACK_ENGINE=none \
+    PAPER_OCR_CONFIDENCE_THRESHOLD=0.80 \
+    PAPER_OCR_TARGET_DPI=250 \
+    PAPER_OCR_LANGUAGES=ara \
+    PAPER_REQUIRE_AUTH=1
+
+# System libraries required by OpenCV headless and PaddleOCR runtime.
+# Tesseract is retained only as an optional secondary fallback when PAPER_OCR_ENGINE=auto.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libgl1 libglib2.0-0 libgomp1 \
+      tesseract-ocr tesseract-ocr-ara tesseract-ocr-fra tesseract-ocr-eng \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /srv/paper
+COPY requirements.txt ./requirements.txt
+COPY requirements-ocr-paddle.txt ./requirements-ocr-paddle.txt
+
+RUN pip install --no-cache-dir -r requirements.txt \
+    && if [ "$PADDLE_FLAVOR" = "cpu" ]; then \
+         pip install --no-cache-dir -r requirements-ocr-paddle.txt; \
+       else \
+         echo "Install the CUDA-matched paddlepaddle-gpu wheel for your host driver before deploying." \
+         && pip install --no-cache-dir "numpy>=1.26,<3.0" "opencv-python-headless>=4.9,<5.0" "paddleocr>=3.0,<4.0"; \
+       fi
+
+COPY app ./app
+RUN useradd --system --uid 10001 --create-home paper \
+    && mkdir -p /var/lib/paper /var/lib/paper/models \
+    && chown -R paper:paper /srv/paper /var/lib/paper
+
+USER paper
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3).read()"
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

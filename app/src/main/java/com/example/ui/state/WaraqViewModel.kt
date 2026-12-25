@@ -12,9 +12,12 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.workDataOf
+import com.example.core.prefs.OcrProviderMode
 import com.example.core.prefs.UserPreferencesRepository
 import com.example.core.prefs.UserPrefs
 import com.example.data.ai.AndroidNetworkMonitor
+import com.example.data.ai.BackendConnectionResult
+import com.example.data.ai.BackendDocumentAiRepository
 import com.example.data.ai.GeminiDocumentAiRepository
 import com.example.data.ai.GeminiConnectionResult
 import com.example.data.local.AppDatabase
@@ -92,16 +95,38 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     private var currentGeminiModel: String = GeminiDocumentAiRepository.DEFAULT_MODEL
     @Volatile
     private var currentGeminiFreeTierMode: Boolean = true
+    @Volatile
+    private var currentOcrProviderMode: OcrProviderMode = OcrProviderMode.GEMINI_FREE_TIER
+    @Volatile
+    private var currentBackendBaseUrl: String = ""
+    @Volatile
+    private var currentBackendApiToken: String = ""
+
     private val aiRepo = GeminiDocumentAiRepository(
         apiKeyProvider = { currentGeminiApiKey },
         modelProvider = { currentGeminiModel },
         freeTierModeProvider = { currentGeminiFreeTierMode },
         isNetworkAvailable = { networkMonitor.isCurrentlyOnline() }
     )
+    private val backendAiRepo = BackendDocumentAiRepository(
+        baseUrlProvider = { currentBackendBaseUrl },
+        apiTokenProvider = { currentBackendApiToken }
+    )
     private val repo = ProjectRepository(application, db.projectDao(), aiRepo)
 
-    val isLiveAiConnected: Boolean get() = aiRepo.isLiveAiConnected
-    val aiStatusNotice: String get() = aiRepo.statusNotice
+    val isLiveAiConnected: Boolean
+        get() = if (currentOcrProviderMode == OcrProviderMode.SELF_HOSTED_BACKEND) {
+            backendAiRepo.isLiveAiConnected
+        } else {
+            aiRepo.isLiveAiConnected
+        }
+
+    val aiStatusNotice: String
+        get() = if (currentOcrProviderMode == OcrProviderMode.SELF_HOSTED_BACKEND) {
+            backendAiRepo.statusNotice
+        } else {
+            aiRepo.statusNotice
+        }
 
     val userPrefs: StateFlow<UserPrefs> = prefsRepo.prefsFlow.stateIn(
         viewModelScope,
@@ -118,6 +143,9 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
                 currentGeminiApiKey = prefs.geminiApiKey
                 currentGeminiModel = prefs.geminiModel
                 currentGeminiFreeTierMode = prefs.geminiFreeTierMode
+                currentOcrProviderMode = prefs.ocrProviderMode
+                currentBackendBaseUrl = prefs.backendBaseUrl
+                currentBackendApiToken = prefs.backendApiToken
             }
         }
         refreshStorageUsage()
@@ -258,6 +286,28 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         candidateModel: String? = null
     ): GeminiConnectionResult = aiRepo.testConnection(candidateKey, candidateModel ?: currentGeminiModel)
 
+    fun setOcrProviderMode(mode: OcrProviderMode) {
+        currentOcrProviderMode = mode
+        viewModelScope.launch { prefsRepo.setOcrProviderMode(mode) }
+    }
+
+    suspend fun setBackendBaseUrl(rawUrl: String): Boolean {
+        val saved = prefsRepo.setBackendBaseUrl(rawUrl)
+        if (saved) currentBackendBaseUrl = rawUrl.trim()
+        return saved
+    }
+
+    suspend fun setBackendApiToken(rawToken: String): Boolean {
+        val saved = prefsRepo.setBackendApiToken(rawToken)
+        if (saved) currentBackendApiToken = rawToken.trim()
+        return saved
+    }
+
+    suspend fun testBackendConnection(
+        candidateBaseUrl: String,
+        candidateToken: String? = null
+    ): BackendConnectionResult = backendAiRepo.testConnection(candidateBaseUrl, candidateToken)
+
     fun refreshStorageUsage() {
         viewModelScope.launch {
             _storageUsageBytes.value = runCatching { repo.getStorageUsageBytes() }.getOrDefault(0L)
@@ -337,8 +387,12 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            // Wait for DataStore's first emission to avoid a false missing-key state.
-            currentGeminiApiKey = prefsRepo.prefsFlow.first().geminiApiKey
+            // Wait for DataStore's first emission to avoid a false unconfigured state.
+            val latestPrefs = prefsRepo.prefsFlow.first()
+            currentGeminiApiKey = latestPrefs.geminiApiKey
+            currentOcrProviderMode = latestPrefs.ocrProviderMode
+            currentBackendBaseUrl = latestPrefs.backendBaseUrl
+            currentBackendApiToken = latestPrefs.backendApiToken
             _bannerMessage.value = null
             val initialDoc = ProjectDocument(
                 id = pending.projectId,
@@ -381,6 +435,12 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         wm.cancelUniqueWork(DocumentProcessingWorker.uniqueWorkName(doc.id))
         _isProcessing.value = false
         viewModelScope.launch {
+            // Only explicit user pause/cancel touches the server job; disconnecting/closing never does.
+            doc.backendJobId?.takeIf { it.isNotBlank() }?.let { serverJobId ->
+                withContext(Dispatchers.IO) {
+                    backendAiRepo.pauseServerJob(serverJobId)
+                }
+            }
             val paused = doc.copy(
                 stages = doc.stages.map { state ->
                     if (state.status == com.example.domain.model.StageStatus.RUNNING) {
@@ -394,7 +454,7 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
             _activeDocument.value = paused
             repo.saveDocument(paused, status = "PAUSED")
         }
-        _bannerMessage.value = "تم إيقاف المعالجة مع حفظ الصفحات المكتملة."
+        _bannerMessage.value = "تم إيقاف المعالجة مؤقتًا مع حفظ الصفحات المكتملة."
     }
 
     fun resumeProcessing() {

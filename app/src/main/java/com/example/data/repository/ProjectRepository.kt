@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import com.example.data.ai.BackendDocumentAiRepository
 import com.example.data.ai.DocumentAiRepository
 import com.example.data.ai.GeminiDocumentAiRepository
 import com.example.data.export.DocumentExporter
@@ -525,6 +526,7 @@ class ProjectRepository(
             val totalPageCount = doc.pages.size.coerceAtLeast(1)
             val realFraction = (completedBefore.toFloat() / totalPageCount).coerceIn(0f, 0.99f)
             val geminiRepo = aiRepository as? GeminiDocumentAiRepository
+            val backendRepo = aiRepository as? BackendDocumentAiRepository
 
             when {
                 pendingPageCount == 0 -> {
@@ -532,10 +534,129 @@ class ProjectRepository(
                         StageId.OCR_LAYOUT,
                         StageStatus.COMPLETED,
                         1f,
-                        "اكتمل استخراج النص المحلي من جميع صفحات PDF دون الحاجة إلى Gemini.",
+                        "اكتمل استخراج النص المحلي من جميع صفحات PDF دون الحاجة إلى OCR خارجي.",
                         System.currentTimeMillis() - t0
                     )
                     saveDocument(doc, status = "PROCESSING")
+                }
+
+                backendRepo != null -> {
+                    if (!backendRepo.isLiveAiConnected) {
+                        val message = "عنوان خادم Paper الذاتي غير مضاف أو غير صالح. اضبط العنوان ورمز الوصول من الإعدادات ثم استأنف."
+                        updateStage(
+                            StageId.OCR_LAYOUT,
+                            StageStatus.FAILED,
+                            realFraction,
+                            message,
+                            System.currentTimeMillis() - t0,
+                            "يرجى إدخال عنوان HTTPS صالح لخادم Paper (أو HTTP في وضع التطوير المحلي)."
+                        )
+                        saveDocument(doc, status = "ERROR")
+                    } else {
+                        val resumeExisting = !doc.backendDocumentId.isNullOrBlank() && !doc.backendJobId.isNullOrBlank()
+                        updateStage(
+                            StageId.OCR_LAYOUT,
+                            StageStatus.RUNNING,
+                            (0.03f + 0.92f * realFraction).coerceIn(0.03f, 0.99f),
+                            if (resumeExisting) {
+                                "جارٍ إعادة الاتصال بالمهمة المستمرة على خادم Paper دون إعادة رفع الملف..."
+                            } else {
+                                "جارٍ رفع المستند وتشغيل التحليل على خادم Paper الذاتي..."
+                            }
+                        )
+                        try {
+                            val enhancedFiles = doc.pages
+                                .filter { it.pageType != PageType.DIGITAL_TEXT }
+                                .mapNotNull { page ->
+                                    val path = page.enhancedImagePath?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                                    val f = File(path)
+                                    if (f.isFile && f.length() > 0L) page.pageIndex to f else null
+                                }.toMap()
+
+                            val blocksByPage = backendRepo.analyzeDocument(
+                                sourceFile = File(doc.originalFilePath),
+                                selectedLanguages = doc.metadata.detectedLanguages,
+                                enhancedPageFiles = enhancedFiles,
+                                existingDocumentId = doc.backendDocumentId,
+                                existingJobId = doc.backendJobId,
+                                onJobCreated = { documentId, jobId ->
+                                    if (doc.backendDocumentId != documentId || doc.backendJobId != jobId) {
+                                        doc = doc.copy(
+                                            backendDocumentId = documentId,
+                                            backendJobId = jobId
+                                        )
+                                        saveDocument(doc, status = "PROCESSING")
+                                    }
+                                },
+                                onProgress = { progress ->
+                                    val scaled = (0.05f + 0.90f * progress.progress.coerceIn(0f, 1f)).coerceIn(0.05f, 0.99f)
+                                    updateStage(
+                                        StageId.OCR_LAYOUT,
+                                        StageStatus.RUNNING,
+                                        scaled,
+                                        "خادم Paper: ${progress.stage}"
+                                    )
+                                }
+                            )
+                            val updatedPages = doc.pages.map { page ->
+                                val serverBlocks = blocksByPage[page.pageIndex]
+                                if (serverBlocks != null) {
+                                    val avgConf = if (serverBlocks.isEmpty()) page.averageConfidence
+                                        else serverBlocks.map { it.confidence }.average().toFloat()
+                                    page.copy(
+                                        blocks = serverBlocks,
+                                        averageConfidence = avgConf,
+                                        ocrCompleted = true,
+                                        ocrError = null
+                                    )
+                                } else page
+                            }
+                            val detectedLangs = backendRepo.lastDetectedAppLanguages()
+                                .takeIf { it.isNotEmpty() } ?: doc.metadata.detectedLanguages
+                            doc = doc.copy(
+                                pages = updatedPages,
+                                metadata = doc.metadata.copy(detectedLanguages = detectedLangs),
+                                isPlaceholderAiUsed = false
+                            )
+                            val incompleteAfter = updatedPages.count { !it.ocrCompleted }
+                            if (incompleteAfter > 0) {
+                                val done = updatedPages.size - incompleteAfter
+                                updateStage(
+                                    StageId.OCR_LAYOUT,
+                                    StageStatus.FAILED,
+                                    (done.toFloat() / updatedPages.size.coerceAtLeast(1)).coerceIn(0f, 0.99f),
+                                    "لم يُرجع الخادم نتائج جميع الصفحات ($incompleteAfter متبقية).",
+                                    System.currentTimeMillis() - t0,
+                                    "أعد المحاولة لاستكمال الصفحات الناقصة فقط."
+                                )
+                                saveDocument(doc, status = "ERROR")
+                            } else {
+                                val totalBlocks = updatedPages.sumOf { it.blocks.size }
+                                updateStage(
+                                    StageId.OCR_LAYOUT,
+                                    StageStatus.COMPLETED,
+                                    1f,
+                                    "اكتمل استخراج $totalBlocks عنصرًا عبر خادم Paper الذاتي (${updatedPages.size} صفحة).",
+                                    System.currentTimeMillis() - t0
+                                )
+                                saveDocument(doc, status = "PROCESSING")
+                            }
+                        } catch (error: kotlinx.coroutines.CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            val doneNow = doc.pages.count { it.ocrCompleted }
+                            val progressNow = (doneNow.toFloat() / doc.pages.size.coerceAtLeast(1)).coerceIn(0f, 0.99f)
+                            updateStage(
+                                StageId.OCR_LAYOUT,
+                                StageStatus.FAILED,
+                                progressNow,
+                                "توقف الاتصال بخادم Paper. المهمة على الخادم محفوظة ويمكن استئناف المتابعة دون إعادة الرفع.",
+                                System.currentTimeMillis() - t0,
+                                error.message ?: "تعذّر إكمال التحليل عبر خادم Paper."
+                            )
+                            saveDocument(doc, status = "ERROR")
+                        }
+                    }
                 }
 
                 geminiRepo == null || !geminiRepo.isLiveAiConnected -> {

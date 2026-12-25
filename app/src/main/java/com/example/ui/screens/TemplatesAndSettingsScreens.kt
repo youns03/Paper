@@ -49,7 +49,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.core.i18n.AppStrings
+import com.example.core.prefs.OcrProviderMode
 import com.example.core.prefs.UserPrefs
+import com.example.data.ai.BackendConnectionResult
 import com.example.data.ai.GeminiConnectionResult
 import com.example.data.ai.GeminiDocumentAiRepository
 import com.example.domain.model.AppLanguage
@@ -154,6 +156,7 @@ private data class TechAuditRow(
     val cost: String
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     strings: AppStrings,
@@ -163,6 +166,12 @@ fun SettingsScreen(
     onLanguageChange: (AppLanguage) -> Unit,
     onThemeChange: (ThemePreference) -> Unit,
     onDefaultModeChange: (ReconstructionMode) -> Unit,
+    onOcrProviderModeChange: (OcrProviderMode) -> Unit = {},
+    onBackendBaseUrlChange: suspend (String) -> Boolean = { false },
+    onBackendApiTokenChange: suspend (String) -> Boolean = { false },
+    onTestBackendConnection: suspend (String, String?) -> BackendConnectionResult = { _, _ ->
+        BackendConnectionResult(false, "تعذّر اختبار اتصال خادم Paper.")
+    },
     onGeminiApiKeyChange: suspend (String) -> Boolean = { false },
     onGeminiModelChange: (String) -> Unit = {},
     onGeminiFreeTierModeChange: (Boolean) -> Unit = {},
@@ -179,11 +188,11 @@ fun SettingsScreen(
         TechAuditRow("Android PdfRenderer / PdfDocument", "PDF import, render & export", "Apache-2.0 (Android SDK)", "مجاني"),
         TechAuditRow("ImageEnhancer (Kotlin)", "Shadow leveling, contrast, sharpen", "Open internal module", "مجاني"),
         TechAuditRow("OOXML DOCX Builder", "Editable Word RTL export", "ECMA-376 / ZipOutputStream", "مجاني"),
+        TechAuditRow("Paper FastAPI Backend (Self-Hosted)", "pdfplumber + pypdfium2 + SQLite checkpoints + Reconstruction", "MIT / BSD / Apache-2.0 (no PyMuPDF)", "استضافة ذاتية"),
+        TechAuditRow("PaddleOCR / PP-StructureV3 (اختياري)", "Arabic layout, reading order & merged-cell tables", "Apache-2.0 (code) — راجع تراخيص الأوزان", "استضافة ذاتية"),
         TechAuditRow("Jetpack Compose & Material 3", "Adaptive UI & RTL layout", "Apache-2.0", "مجاني"),
         TechAuditRow("Room & DataStore", "Local projects, versions & prefs", "Apache-2.0", "مجاني"),
-        TechAuditRow("Moshi", "Structured document JSON model", "Apache-2.0", "مجاني"),
-        TechAuditRow("IBM Plex / Cairo / Amiri Fonts", "Bundled Arabic & Latin typography", "SIL OFL 1.1", "مجاني"),
-        TechAuditRow("OkHttp + Gemini Developer API", "النسخة المجانية الرسمية من Google AI Studio (بدون فاتورة)", "Apache-2.0 (client); Google Free Tier terms", "مجاني بحدود")
+        TechAuditRow("OkHttp + Gemini Developer API (انتقالي)", "خيار احتياطي انتقالي عبر Google AI Studio المجاني", "Apache-2.0 (client); Google Free Tier terms", "مجاني بحدود")
     )
 
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -201,16 +210,62 @@ fun SettingsScreen(
             }
 
             item {
-                GeminiApiSettingsCard(
-                    currentApiKey = prefs.geminiApiKey,
-                    currentModel = prefs.geminiModel,
-                    freeTierMode = prefs.geminiFreeTierMode,
-                    onSave = onGeminiApiKeyChange,
-                    onModelChange = onGeminiModelChange,
-                    onFreeTierModeChange = onGeminiFreeTierModeChange,
-                    onLoadModels = onLoadGeminiModels,
-                    onTest = onTestGeminiConnection
-                )
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "مزوّد التعرف الضوئي (OCR)",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            "يمكنك تشغيل المعالجة عبر خادم Paper الذاتي المستقل (دون أي اعتماد إلزامي على Gemini)، أو الإبقاء مؤقتًا على مفتاح Gemini المجاني أثناء فترة الانتقال.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(
+                                selected = prefs.ocrProviderMode == OcrProviderMode.SELF_HOSTED_BACKEND,
+                                onClick = { onOcrProviderModeChange(OcrProviderMode.SELF_HOSTED_BACKEND) },
+                                label = { Text("خادم Paper الذاتي") }
+                            )
+                            FilterChip(
+                                selected = prefs.ocrProviderMode == OcrProviderMode.GEMINI_FREE_TIER,
+                                onClick = { onOcrProviderModeChange(OcrProviderMode.GEMINI_FREE_TIER) },
+                                label = { Text("Gemini المجاني (انتقالي)") }
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (prefs.ocrProviderMode == OcrProviderMode.SELF_HOSTED_BACKEND) {
+                item {
+                    SelfHostedBackendSettingsCard(
+                        currentBaseUrl = prefs.backendBaseUrl,
+                        currentApiToken = prefs.backendApiToken,
+                        onSaveUrl = onBackendBaseUrlChange,
+                        onSaveToken = onBackendApiTokenChange,
+                        onTest = onTestBackendConnection
+                    )
+                }
+            } else {
+                item {
+                    GeminiApiSettingsCard(
+                        currentApiKey = prefs.geminiApiKey,
+                        currentModel = prefs.geminiModel,
+                        freeTierMode = prefs.geminiFreeTierMode,
+                        onSave = onGeminiApiKeyChange,
+                        onModelChange = onGeminiModelChange,
+                        onFreeTierModeChange = onGeminiFreeTierModeChange,
+                        onLoadModels = onLoadGeminiModels,
+                        onTest = onTestGeminiConnection
+                    )
+                }
             }
 
             item {
@@ -578,6 +633,128 @@ private fun GeminiApiSettingsCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            result?.let { status ->
+                Text(
+                    status.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (status.success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SelfHostedBackendSettingsCard(
+    currentBaseUrl: String,
+    currentApiToken: String,
+    onSaveUrl: suspend (String) -> Boolean,
+    onSaveToken: suspend (String) -> Boolean,
+    onTest: suspend (String, String?) -> BackendConnectionResult
+) {
+    val scope = rememberCoroutineScope()
+    var urlText by remember(currentBaseUrl) { mutableStateOf(currentBaseUrl) }
+    var tokenText by remember(currentApiToken) { mutableStateOf(currentApiToken) }
+    var showToken by remember { mutableStateOf(false) }
+    var isTesting by remember { mutableStateOf(false) }
+    var result by remember { mutableStateOf<BackendConnectionResult?>(null) }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    "خادم Paper الذاتي (OCR + تخطيط + إعادة بناء)",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.secondaryContainer
+                ) {
+                    Text(
+                        text = "بدون اعتماد على Gemini",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+            Text(
+                "تستمر المعالجة الطويلة على الخادم حتى بعد إغلاق التطبيق أو انقطاع الشبكة، مع حفظ تقدّم كل صفحة في قاعدة بيانات SQLite واستئناف المتابعة دون إعادة الرفع.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedTextField(
+                value = urlText,
+                onValueChange = { urlText = it; result = null },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("عنوان الخادم (مثال: https://paper.yourdomain.com)") },
+                singleLine = true
+            )
+            OutlinedTextField(
+                value = tokenText,
+                onValueChange = { tokenText = it; result = null },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("رمز الوصول (PAPER_API_TOKEN)") },
+                singleLine = true,
+                visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { showToken = !showToken }) {
+                        Icon(
+                            imageVector = if (showToken) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = if (showToken) "إخفاء الرمز" else "إظهار الرمز"
+                        )
+                    }
+                }
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            val urlOk = onSaveUrl(urlText.trim())
+                            val tokenOk = if (urlOk) onSaveToken(tokenText.trim()) else false
+                            result = if (urlOk && tokenOk) {
+                                BackendConnectionResult(
+                                    true,
+                                    "تم حفظ عنوان الخادم ورمز الوصول مشفرًا عبر Android Keystore."
+                                )
+                            } else if (!urlOk) {
+                                BackendConnectionResult(
+                                    false,
+                                    "عنوان الخادم غير صالح. إصدار Release يتطلب HTTPS؛ وضع التطوير Debug يسمح بـ HTTP محلي فقط."
+                                )
+                            } else {
+                                BackendConnectionResult(false, "تعذّر حفظ رمز الوصول.")
+                            }
+                        }
+                    },
+                    enabled = urlText.isNotBlank()
+                ) { Text("حفظ الإعدادات") }
+
+                OutlinedButton(
+                    onClick = {
+                        isTesting = true
+                        result = null
+                        scope.launch {
+                            result = onTest(urlText.trim(), tokenText.trim().ifBlank { null })
+                            isTesting = false
+                        }
+                    },
+                    enabled = urlText.isNotBlank() && !isTesting
+                ) { Text(if (isTesting) "جارٍ الفحص…" else "اختبار الاتصال وفحص المحرك") }
+            }
             result?.let { status ->
                 Text(
                     status.message,

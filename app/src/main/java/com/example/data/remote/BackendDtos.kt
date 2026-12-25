@@ -30,6 +30,27 @@ data class BackendSession(
 )
 
 @JsonClass(generateAdapter = true)
+data class BackendEngineDetail(
+    val name: String = "",
+    val version: String = "",
+    val available: Boolean = false,
+    @Json(name = "supports_layout") val supportsLayout: Boolean = false,
+    @Json(name = "supports_tables") val supportsTables: Boolean = false,
+    val hardware: String = "cpu"
+)
+
+@JsonClass(generateAdapter = true)
+data class BackendEnginesStatus(
+    @Json(name = "configured_primary") val configuredPrimary: String = "auto",
+    @Json(name = "configured_fallback") val configuredFallback: String = "none",
+    @Json(name = "active_primary") val activePrimary: String? = null,
+    @Json(name = "active_fallback") val activeFallback: String? = null,
+    @Json(name = "ready_for_scanned_ocr") val readyForScannedOcr: Boolean = false,
+    @Json(name = "gpu_available") val gpuAvailable: Boolean = false,
+    val engines: Map<String, BackendEngineDetail> = emptyMap()
+)
+
+@JsonClass(generateAdapter = true)
 data class BackendDocument(
     val id: String = "",
     val filename: String = "",
@@ -74,13 +95,45 @@ data class BackendStructure(
 @JsonClass(generateAdapter = true)
 data class BackendPage(
     val id: String = "",
+    @Json(name = "schema_version") val schemaVersion: String = "1.0",
     @Json(name = "page_index") val pageIndex: Int = 0,
     val width: Float = 0f,
     val height: Float = 0f,
-    /** digital_pdf_text | tesseract_ocr | unprocessed */
+    val rotation: Int = 0,
+    val direction: String = "rtl",
+    /** digital_pdf_text | tesseract_ocr | paddleocr_pp_structure_v3 | unprocessed */
     val source: String = "",
+    val engine: String = "",
+    @Json(name = "engine_version") val engineVersion: String = "",
+    @Json(name = "confidence_avg") val confidenceAvg: Float = 0f,
+    val warnings: List<String> = emptyList(),
+    val elements: List<BackendBlock> = emptyList(),
     val blocks: List<BackendBlock> = emptyList(),
     val error: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class BackendTableCell(
+    val row: Int = 0,
+    val column: Int = 0,
+    val text: String = "",
+    @Json(name = "row_span") val rowSpan: Int = 1,
+    @Json(name = "column_span") val columnSpan: Int = 1,
+    @Json(name = "is_header") val isHeader: Boolean = false,
+    val direction: String = "ltr",
+    val confidence: Float = 0f
+)
+
+@JsonClass(generateAdapter = true)
+data class BackendTableV2(
+    @Json(name = "row_count") val rowCount: Int = 0,
+    @Json(name = "column_count") val columnCount: Int = 0,
+    @Json(name = "has_header_row") val hasHeaderRow: Boolean = true,
+    @Json(name = "is_rtl") val isRtl: Boolean = false,
+    val confidence: Float = 0f,
+    val cells: List<BackendTableCell> = emptyList(),
+    val rows: List<List<String>> = emptyList(),
+    val warnings: List<String> = emptyList()
 )
 
 @JsonClass(generateAdapter = true)
@@ -95,7 +148,7 @@ data class BackendBlock(
     val id: String = "",
     @Json(name = "page_index") val pageIndex: Int = 0,
     /**
-     * Backend block type. Current values: "paragraph", "heading".
+     * Backend block/element type ("paragraph", "heading", "heading_1", "table", "unknown_region", etc.).
      * Kept as a raw string so new backend types never crash older apps.
      */
     val type: String = "paragraph",
@@ -109,9 +162,12 @@ data class BackendBlock(
     @Json(name = "reading_order") val readingOrder: Int = 0,
     /** Normalized [left, top, right, bottom] in 0..1 relative to the page. */
     val bbox: List<Float> = emptyList(),
-    /** digital_pdf_text | digital_pdf_table | tesseract_ocr */
+    /** digital_pdf_text | digital_pdf_table | tesseract_ocr | paddleocr_pp_structure_v3 */
     val source: String = "",
-    @Json(name = "table_data") val tableData: BackendTableData? = null
+    @Json(name = "engine_version") val engineVersion: String = "",
+    @Json(name = "table_data") val tableData: BackendTableData? = null,
+    @Json(name = "table_v2") val tableV2: BackendTableV2? = null,
+    val warnings: List<String> = emptyList()
 )
 
 /** Error envelope returned by FastAPI (`{"detail": "..."}`), or a local fallback. */
