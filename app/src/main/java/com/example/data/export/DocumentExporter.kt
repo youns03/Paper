@@ -14,6 +14,7 @@ import android.text.TextDirectionHeuristics
 import android.text.TextPaint
 import androidx.core.content.res.ResourcesCompat
 import com.example.R
+import com.example.data.pdf.PdfProcessor
 import com.example.domain.model.BlockAlignment
 import com.example.domain.model.BlockType
 import com.example.domain.model.DesignTemplate
@@ -67,7 +68,17 @@ object DocumentExporter {
         val template = TemplateCatalog.byId(settings.templateId)
 
         val pageCount = when (settings.format) {
-            ExportFormat.PDF -> exportPdf(context, safeDocument, template, settings, outFile)
+            ExportFormat.PDF -> {
+                val renderedPages = exportPdf(context, safeDocument, template, settings, outFile)
+                val inspection = PdfProcessor.inspectLocalPdf(outFile, fileName)
+                check(
+                    !inspection.isCorrupted && !inspection.isEncrypted &&
+                        inspection.pageCount == renderedPages
+                ) {
+                    "تعذّر التحقق من سلامة PDF الناتج أو عدد صفحاته؛ لم يُعتمد التصدير كعملية ناجحة."
+                }
+                renderedPages
+            }
             ExportFormat.DOCX -> {
                 exportDocx(safeDocument, template, settings, outFile)
                 safeDocument.pages.size.coerceAtLeast(1)
