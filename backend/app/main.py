@@ -33,7 +33,7 @@ from .document_intelligence import (
     table_element_or_unknown,
     upgrade_page_to_schema_v2,
 )
-from .ocr_engine import OcrDispatcher
+from .ocr_engine import OcrDispatcher, PageAnalysis
 from .preprocessing import compute_render_scale
 from .reconstruction import reconstruct_html, reconstruct_json, reconstruct_markdown
 
@@ -121,8 +121,13 @@ class Store:
                 """
             )
             columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)").fetchall()}
-            if "languages" not in columns:
-                db.execute("ALTER TABLE jobs ADD COLUMN languages TEXT NOT NULL DEFAULT 'ara'")
+            for col_name, col_def in (
+                ("languages", "TEXT NOT NULL DEFAULT 'ara'"),
+                ("engine", "TEXT"),
+                ("model", "TEXT"),
+            ):
+                if col_name not in columns:
+                    db.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_def}")
             page_columns = {row["name"] for row in db.execute("PRAGMA table_info(job_pages)").fetchall()}
             for col_name, col_def in (
                 ("engine", "TEXT"),
@@ -404,20 +409,39 @@ class Store:
         stage: str,
         error: str | None = None,
         result: dict[str, Any] | None = None,
+        engine: str | None = None,
+        model: str | None = None,
     ) -> None:
         with self.connect() as db:
-            db.execute(
-                "UPDATE jobs SET status = ?, progress = ?, stage = ?, error = ?, result_json = ?, updated_at = ? WHERE id = ?",
-                (
-                    status,
-                    progress,
-                    stage,
-                    error,
-                    json.dumps(result, ensure_ascii=False) if result is not None else None,
-                    utc_now(),
-                    job_id,
-                ),
-            )
+            if engine is not None or model is not None:
+                db.execute(
+                    "UPDATE jobs SET status = ?, progress = ?, stage = ?, error = ?, result_json = ?, "
+                    "engine = COALESCE(?, engine), model = COALESCE(?, model), updated_at = ? WHERE id = ?",
+                    (
+                        status,
+                        progress,
+                        stage,
+                        error,
+                        json.dumps(result, ensure_ascii=False) if result is not None else None,
+                        engine,
+                        model,
+                        utc_now(),
+                        job_id,
+                    ),
+                )
+            else:
+                db.execute(
+                    "UPDATE jobs SET status = ?, progress = ?, stage = ?, error = ?, result_json = ?, updated_at = ? WHERE id = ?",
+                    (
+                        status,
+                        progress,
+                        stage,
+                        error,
+                        json.dumps(result, ensure_ascii=False) if result is not None else None,
+                        utc_now(),
+                        job_id,
+                    ),
+                )
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self.connect() as db:
@@ -676,6 +700,27 @@ def ocr_image(image: Image.Image, page_index: int, requested: list[str]) -> list
     return analysis.elements
 
 
+_DEFAULT_OCR_IMAGE = ocr_image
+
+
+def _run_page_ocr(image: Image.Image, page_index: int, requested: list[str]) -> PageAnalysis:
+    """Use full PageAnalysis from OCR_DISPATCHER unless tests monkeypatched ocr_image."""
+    if ocr_image is _DEFAULT_OCR_IMAGE:
+        return OCR_DISPATCHER.analyze_page(image, page_index, requested)
+    elements = ocr_image(image, page_index, requested)
+    confs = [float(el.get("confidence", 0.0)) for el in elements if isinstance(el, dict)]
+    avg_conf = round(sum(confs) / len(confs), 4) if confs else 0.0
+    source = str(elements[0].get("source") or "custom_ocr") if elements else "custom_ocr"
+    return PageAnalysis(
+        engine=source,
+        engine_version="custom-override",
+        source=source,
+        elements=elements,
+        confidence_avg=avg_conf,
+        preprocessing_profile={"name": "custom_override"},
+    )
+
+
 def analyze_document(store: Store, document_id: str, job_id: str, requested_languages: list[str]) -> None:
     """Analyze one page at a time and persist checkpoints without retaining a long PDF in RAM."""
     document = store.get_document(document_id)
@@ -747,9 +792,7 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                                     scale = compute_render_scale(width, height, target_dpi=TARGET_DPI)
                                     image = render_pdf_page(render_pdf, index, scale=scale)
                                 try:
-                                    analysis = OCR_DISPATCHER.analyze_page(
-                                        image, index, requested_languages
-                                    )
+                                    analysis = _run_page_ocr(image, index, requested_languages)
                                 finally:
                                     image.close()
                                 page_result = build_schema_v2_page(
@@ -853,7 +896,7 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                         image = original_image.convert("RGB")
                 try:
                     width, height = image.size
-                    analysis = OCR_DISPATCHER.analyze_page(image, 0, requested_languages)
+                    analysis = _run_page_ocr(image, 0, requested_languages)
                 finally:
                     image.close()
                 page_result = build_schema_v2_page(
@@ -895,10 +938,14 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
             "pages_paged": inline_pages is None,
         }
         store.save_structure(document_id, structure)
+        primary_engine = OCR_DISPATCHER.select_primary()
+        job_engine = primary_engine.name if primary_engine else "digital_pdf_only"
+        job_model = primary_engine.version if primary_engine else "pdfplumber-digital-v1"
         if failed_count == total_pages:
             store.update_job(
                 job_id, status="failed", progress=1.0, stage="failed",
                 error="; ".join(page_errors), result=structure,
+                engine=job_engine, model=job_model,
             )
         else:
             store.update_job(
@@ -908,6 +955,7 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                 stage="complete",
                 error="; ".join(page_errors) if page_errors else None,
                 result=structure,
+                engine=job_engine, model=job_model,
             )
     except Exception as error:
         store.update_job(job_id, status="failed", progress=1.0, stage="failed", error=str(error))

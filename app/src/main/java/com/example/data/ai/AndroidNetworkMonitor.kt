@@ -7,58 +7,10 @@ import android.net.NetworkCapabilities
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import okhttp3.ConnectionPool
-import okhttp3.OkHttpClient
-import java.util.concurrent.TimeUnit
 
 /**
- * Single centralized OkHttpClient shared by ViewModel and WorkManager workers.
- *
- * Ensures unified DNS policy (system DNS -> retry -> validated DoH fallback),
- * bounded connection pooling, explicit timeouts, and clean socket/DNS reset on
- * connectivity changes.
- */
-internal object GeminiHttpClient {
-    @Volatile
-    private var dnsInstance: GeminiApiDns? = null
-    @Volatile
-    private var poolInstance: ConnectionPool? = null
-
-    val dns: GeminiApiDns by lazy {
-        GeminiApiDns(dohResolver = PublicDohResolver()).also { dnsInstance = it }
-    }
-
-    private val pool: ConnectionPool by lazy {
-        ConnectionPool(5, 3, TimeUnit.MINUTES).also { poolInstance = it }
-    }
-
-    val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .dns(dns)
-            .connectionPool(pool)
-            .retryOnConnectionFailure(true)
-            .connectTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(90, TimeUnit.SECONDS)
-            .readTimeout(150, TimeUnit.SECONDS)
-            .callTimeout(180, TimeUnit.SECONDS)
-            .build()
-    }
-
-    /** Evicts pooled sockets if initialized so subsequent retries establish fresh connections. */
-    fun evictIdleConnections() {
-        runCatching { poolInstance?.evictAll() }
-    }
-
-    /** Clears cached DNS entries and dead sockets if initialized when the network drops or changes. */
-    fun onNetworkChanged() {
-        runCatching { dnsInstance?.clearCache() }
-        evictIdleConnections()
-    }
-}
-
-/**
- * Observes real Android connectivity (excluding unvalidated captive portals when possible)
- * and automatically clears stale Gemini sockets/DNS whenever the default network changes.
+ * Observes real Android connectivity state for UI indicators and worker scheduling.
+ * Contains no third-party cloud or AI provider coupling.
  */
 class AndroidNetworkMonitor(context: Context) {
     private val connectivityManager =
@@ -69,19 +21,11 @@ class AndroidNetworkMonitor(context: Context) {
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            runCatching {
-                val nowOnline = checkCurrentlyOnline()
-                _isOnline.value = nowOnline
-                // Fresh network route available: clear any stale DNS/socket state from the prior network.
-                GeminiHttpClient.onNetworkChanged()
-            }
+            runCatching { _isOnline.value = checkCurrentlyOnline() }
         }
 
         override fun onLost(network: Network) {
-            runCatching {
-                _isOnline.value = checkCurrentlyOnline()
-                GeminiHttpClient.onNetworkChanged()
-            }
+            runCatching { _isOnline.value = checkCurrentlyOnline() }
         }
 
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {

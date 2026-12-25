@@ -52,8 +52,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.i18n.AppStrings
-import com.example.data.ai.GeminiConnectionState
-import com.example.data.ai.GeminiNetworkPolicy
 import com.example.domain.model.ProjectDocument
 import com.example.domain.model.StageId
 import com.example.domain.model.StageStatus
@@ -96,26 +94,21 @@ fun PipelineScreen(
     else document.stages.map { it.progress }.average().toFloat().coerceIn(0f, 1f)
 
     val latestErrorText = failedStage?.errorDetail ?: activeStage?.errorDetail
-    val classifiedError = latestErrorText?.takeIf { it.isNotBlank() }?.let {
-        GeminiNetworkPolicy.classifyThrowable(IllegalStateException(it))
-    }
-    val needsSettingsAction = classifiedError?.state in setOf(
-        GeminiConnectionState.AUTH_OR_CONFIG_ERROR,
-        GeminiConnectionState.BILLING_REQUIRED
-    ) || !isLiveAiConnected
+    val classifiedError = latestErrorText?.takeIf { it.isNotBlank() }?.let(::classifyBackendError)
+    val needsSettingsAction = (classifiedError?.requiresSettings == true) || !isLiveAiConnected
 
     val (connLabel, connIcon, connTint) = when {
-        !isOnline -> Triple("غير متصل بالإنترنت", Icons.Outlined.CloudOff, MaterialTheme.colorScheme.error)
-        !isLiveAiConnected -> Triple("مفتاح Gemini غير مضاف", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.error)
-        classifiedError?.state == GeminiConnectionState.DNS_FAILED ->
-            Triple("تعذّر تحليل DNS لخادم Google", Icons.Outlined.CloudOff, MaterialTheme.colorScheme.error)
+        !isOnline -> Triple("غير متصل بالشبكة", Icons.Outlined.CloudOff, MaterialTheme.colorScheme.error)
+        !isLiveAiConnected -> Triple("خادم Paper غير مضبوط", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.error)
+        classifiedError?.isDnsFailure == true ->
+            Triple("تعذّر تحليل عنوان خادم Paper (DNS)", Icons.Outlined.CloudOff, MaterialTheme.colorScheme.error)
         waitingForRetry ->
-            Triple("في انتظار استقرار الاتصال", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.primary)
+            Triple("في انتظار استقرار الاتصال بالخادم", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.primary)
         hasFailed && classifiedError?.isTemporary == true ->
-            Triple("توقف مؤقت بالاتصال", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.error)
+            Triple("توقف مؤقت بالاتصال بالخادم", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.error)
         hasFailed ->
             Triple("يتطلب إجراءً في الإعدادات", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.error)
-        else -> Triple("متصل بـ Gemini (الخطة المجانية)", Icons.Outlined.CloudDone, StudioSuccess)
+        else -> Triple("متصل بخادم Paper الذاتي", Icons.Outlined.CloudDone, StudioSuccess)
     }
 
     Scaffold(
@@ -372,7 +365,7 @@ fun PipelineScreen(
                                         ?: document.stages.sumOf { it.durationMs }) / 1000.0
                                     Text(
                                         text = "الزمن الكلي: ${"%.1f".format(totalSec)} ث • " +
-                                            "النموذج: ${metrics.modelId.ifBlank { "محلي" }}" +
+                                            "المحرك: ${metrics.engineName.ifBlank { metrics.modelId.ifBlank { "محلي" } }}" +
                                             if (metrics.activeBatchSize > 0) " • الدفعة: ${metrics.activeBatchSize}" else "",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -395,20 +388,14 @@ fun PipelineScreen(
                                             style = MaterialTheme.typography.bodySmall
                                         )
                                         Text(
-                                            text = "انتظار Gemini: ${formatMetricMs(metrics.geminiWaitMs)}",
-                                            style = MaterialTheme.typography.bodySmall
-                                        )
-                                        Text(
-                                            text = "تهدئة الحصة: ${formatMetricMs(metrics.pacingWaitMs)}",
+                                            text = "انتظار الخادم: ${formatMetricMs(metrics.backendWaitMs)}",
                                             style = MaterialTheme.typography.bodySmall
                                         )
                                     }
                                     Text(
                                         text = "الطلبات: ${metrics.apiRequestsUsed} • " +
                                             "إعادة المحاولة: ${metrics.retryCount} • " +
-                                            "حد 429: ${metrics.rateLimit429Count} • " +
-                                            "تقسيم الدفعات: ${metrics.fallbackSplitCount} • " +
-                                            "محلي: ${metrics.localPagesCount} / Gemini: ${metrics.geminiPagesCount}",
+                                            "محلي: ${metrics.localPagesCount} / الخادم: ${metrics.backendOcrPagesCount}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -473,6 +460,63 @@ fun PipelineScreen(
             }
         }
     }
+}
+
+private data class BackendErrorSummary(
+    val userMessageAr: String,
+    val isTemporary: Boolean,
+    val requiresSettings: Boolean,
+    val isDnsFailure: Boolean
+)
+
+private fun classifyBackendError(raw: String): BackendErrorSummary {
+    val normalized = raw.lowercase()
+    val requiresSettings = listOf(
+        "عنوان خادم paper",
+        "عنوان https",
+        "عنوان الخادم غير صالح",
+        "رمز الوصول",
+        "paper_api_token",
+        "http 401",
+        "http 403",
+        "unauthorized",
+        "authentication required",
+        "محرك ocr غير جاهز",
+        "no ocr engine is available",
+        "غير مضاف"
+    ).any { normalized.contains(it) }
+
+    val isDnsFailure = listOf(
+        "unable to resolve host",
+        "no address associated with hostname",
+        "unknownhost"
+    ).any { normalized.contains(it) }
+
+    val isTemporary = !requiresSettings && (isDnsFailure || listOf(
+        "connectexception",
+        "sockettimeout",
+        "socketexception",
+        "timed out",
+        "connection reset",
+        "connection shutdown",
+        "network is unreachable",
+        "no route to host",
+        "http 429",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "تعذّر الاتصال بخادم paper",
+        "توقف الاتصال بخادم paper",
+        "انتهت مهلة"
+    ).any { normalized.contains(it) })
+
+    return BackendErrorSummary(
+        userMessageAr = raw,
+        isTemporary = isTemporary,
+        requiresSettings = requiresSettings,
+        isDnsFailure = isDnsFailure
+    )
 }
 
 private fun formatMetricMs(ms: Long): String = when {

@@ -227,33 +227,73 @@ class PaddleOcrEngine:
         except ImportError:
             return "paddleocr-not-installed"
 
+    def inspect_model_dir(self) -> dict[str, Any]:
+        """Inspect local persistent model storage without downloading anything."""
+        exists = self.model_dir.exists() and self.model_dir.is_dir()
+        file_count = 0
+        total_bytes = 0
+        if exists:
+            for item in self.model_dir.rglob("*"):
+                if item.is_file():
+                    try:
+                        size = item.stat().st_size
+                    except OSError:
+                        continue
+                    if size > 0:
+                        file_count += 1
+                        total_bytes += size
+        offline_only = os.getenv("PAPER_OFFLINE_MODELS", "0").lower() in {"1", "true", "yes"}
+        return {
+            "model_dir": str(self.model_dir),
+            "model_dir_present": exists,
+            "model_file_count": file_count,
+            "model_bytes": total_bytes,
+            "models_ready": bool(exists and file_count > 0),
+            "offline_only": offline_only,
+        }
+
     def is_available(self) -> bool:
-        return _module_installed("paddleocr") and _module_installed("paddle")
+        if not (_module_installed("paddleocr") and _module_installed("paddle")):
+            return False
+        info = self.inspect_model_dir()
+        if info["offline_only"] and not info["models_ready"]:
+            return False
+        return True
 
     def availability_details(self) -> dict[str, Any]:
         has_paddleocr = _module_installed("paddleocr")
         has_paddle = _module_installed("paddle")
-        has_models_dir = self.model_dir.exists()
+        model_info = self.inspect_model_dir()
+        ready = bool(
+            has_paddleocr
+            and has_paddle
+            and (model_info["models_ready"] or not model_info["offline_only"])
+        )
         return {
             "name": self.name,
             "version": self.version,
-            "available": bool(has_paddleocr and has_paddle),
+            "available": ready,
             "python_package": has_paddleocr,
             "paddle_runtime": has_paddle,
-            "model_dir": str(self.model_dir),
-            "model_dir_present": has_models_dir,
             "default_lang": self.lang,
             "supports_layout": True,
             "supports_tables": True,
             "hardware": "gpu" if _detect_gpu_available() else "cpu",
             "install_hint": "Install requirements-ocr-paddle.txt via Dockerfile.paddle on a Linux/Docker host.",
+            **model_info,
         }
 
     def _get_pipeline(self, requested_languages: list[str]) -> Any:
-        if not self.is_available():
+        if not (_module_installed("paddleocr") and _module_installed("paddle")):
             raise OcrEngineUnavailableError(
                 "PaddleOCR / PP-StructureV3 is not installed in this runtime. "
                 "Deploy with backend/Dockerfile.paddle and mount PAPER_MODEL_DIR."
+            )
+        model_info = self.inspect_model_dir()
+        if model_info["offline_only"] and not model_info["models_ready"]:
+            raise OcrEngineUnavailableError(
+                f"PAPER_OFFLINE_MODELS=1 is set, but no model files were found in {self.model_dir}. "
+                "Pre-populate the persistent volume before starting the server."
             )
         with self._lock:
             if self._pipeline is not None:
@@ -271,12 +311,17 @@ class PaddleOcrEngine:
                     lang = "en"
 
             self.lang = lang
-            self._pipeline = PPStructureV3(
-                lang=lang,
-                use_doc_orientation_classify=True,
-                use_doc_unwarping=False,
-                use_textline_orientation=True,
-            )
+            try:
+                self._pipeline = PPStructureV3(
+                    lang=lang,
+                    use_doc_orientation_classify=True,
+                    use_doc_unwarping=False,
+                    use_textline_orientation=True,
+                )
+            except Exception as exc:
+                raise OcrEngineUnavailableError(
+                    f"Failed to initialize PaddleOCR/PP-StructureV3 models from {self.model_dir}: {exc}"
+                ) from exc
             return self._pipeline
 
     def analyze_page(
@@ -586,6 +631,7 @@ class OcrDispatcher:
     def status_report(self) -> dict[str, Any]:
         primary = self.select_primary()
         fallback = self.select_fallback(primary.name) if primary else None
+        engine_details = {name: engine.availability_details() for name, engine in self.engines.items()}
         return {
             "configured_primary": self.preferred_engine,
             "configured_fallback": self.fallback_engine,
@@ -594,7 +640,9 @@ class OcrDispatcher:
             "active_fallback": fallback.name if fallback else None,
             "ready_for_scanned_ocr": primary is not None,
             "gpu_available": _detect_gpu_available(),
-            "engines": {name: engine.availability_details() for name, engine in self.engines.items()},
+            "model_dir": os.getenv("PAPER_MODEL_DIR", "/var/lib/paper/models"),
+            "offline_models_only": os.getenv("PAPER_OFFLINE_MODELS", "0").lower() in {"1", "true", "yes"},
+            "engines": engine_details,
         }
 
     def analyze_page(

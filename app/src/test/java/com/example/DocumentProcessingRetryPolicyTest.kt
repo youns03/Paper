@@ -8,50 +8,31 @@ import org.junit.Test
 class DocumentProcessingRetryPolicyTest {
 
     @Test
-    fun networkTimeoutIsRetried() {
+    fun backendTimeoutIsRetried() {
         assertTrue(
             DocumentProcessingWorker.isRetryableFailure(
-                "انتهت مهلة الاتصال بـ Gemini. أعد المحاولة عند استقرار الشبكة."
+                "انتهت مهلة انتظار اكتمال التحليل على الخادم."
             )
         )
     }
 
     @Test
-    fun temporaryServiceOutageIsRetried() {
+    fun backendTemporaryOutageIsRetried() {
         assertTrue(
             DocumentProcessingWorker.isRetryableFailure(
-                "خدمة Gemini مشغولة أو غير متاحة مؤقتًا. أعد المحاولة لاحقًا."
+                "توقف الاتصال بخادم Paper. المهمة محفوظة ويمكن استئناف المتابعة."
             )
         )
     }
 
     @Test
-    fun shortRateLimitIsRetried() {
+    fun server503IsRetried() {
         assertTrue(
             DocumentProcessingWorker.isRetryableFailure(
-                "طلبات Gemini كثيرة حاليًا. سيحاول التطبيق مجددًا."
+                "HTTP 503 Service Unavailable"
             )
         )
     }
-
-    @Test
-    fun dailyQuotaExhaustionIsNotRetriedAutomatically() {
-        assertFalse(
-            DocumentProcessingWorker.isRetryableFailure(
-                "تم بلوغ حصة Gemini. انتظر تجددها ثم استأنف."
-            )
-        )
-    }
-
-    @Test
-    fun invalidApiKeyIsNotRetriedAutomatically() {
-        assertFalse(
-            DocumentProcessingWorker.isRetryableFailure(
-                "مفتاح Gemini غير صالح أو لا يملك صلاحية استخدام النموذج."
-            )
-        )
-    }
-
 
     @Test
     fun connectionResetIsRetriedFromSavedCheckpoint() {
@@ -63,37 +44,46 @@ class DocumentProcessingRetryPolicyTest {
     }
 
     @Test
-    fun unsupportedRegionIsNeverRetriedAsATransientNetworkFailure() {
+    fun missingBackendUrlIsNotRetriedAutomatically() {
         assertFalse(
             DocumentProcessingWorker.isRetryableFailure(
-                "HTTP 400 FAILED_PRECONDITION: User location is not supported for the API use."
+                "عنوان خادم Paper الذاتي غير مضاف أو غير صالح."
             )
         )
     }
 
     @Test
-    fun locationEligibilityFailureIsNotRetriedAutomatically() {
+    fun unauthorizedBackendTokenIsNotRetriedAutomatically() {
         assertFalse(
             DocumentProcessingWorker.isRetryableFailure(
-                "رفضت Google Gemini API الطلب بسبب قيد أهلية الموقع (FAILED_PRECONDITION)."
+                "HTTP 401 Authentication required: تحقق من رمز الوصول PAPER_API_TOKEN."
             )
         )
     }
 
     @Test
-    fun unsupportedModelIsNotRetriedAutomatically() {
+    fun httpsRequiredErrorIsNotRetriedAutomatically() {
         assertFalse(
             DocumentProcessingWorker.isRetryableFailure(
-                "النموذج المطلوب غير متاح لهذا المفتاح أو المشروع."
+                "يرجى إدخال عنوان HTTPS صالح لخادم Paper."
             )
         )
     }
 
     @Test
-    fun freeTierModelUnavailableIsNotRetriedAutomatically() {
+    fun missingOcrEngineIsNotRetriedAutomatically() {
         assertFalse(
             DocumentProcessingWorker.isRetryableFailure(
-                "هذا النموذج غير مشمول في النسخة المجانية من Google AI Studio بدون فاتورة (limit: 0)."
+                "No OCR engine is available on the self-hosted server."
+            )
+        )
+    }
+
+    @Test
+    fun payloadTooLargeIsNotRetriedAutomatically() {
+        assertFalse(
+            DocumentProcessingWorker.isRetryableFailure(
+                "HTTP 413 File exceeds the configured upload limit."
             )
         )
     }

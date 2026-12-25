@@ -164,7 +164,7 @@ data class DocumentPage(
     val skewAngleDeg: Float = 0f,
     val averageConfidence: Float = 0f,
     val blocks: List<DocumentBlock> = emptyList(),
-    /** True after a local text layer or Gemini has completely handled this page, including blank pages. */
+    /** True after a local text layer or self-hosted backend OCR has completely handled this page, including blank pages. */
     val ocrCompleted: Boolean = false,
     /** Classified error message when the latest OCR attempt for this page failed; cleared on success. */
     val ocrError: String? = null
@@ -211,17 +211,17 @@ data class PipelineMetrics(
     val imageRenderMs: Long = 0L,
     val imageEnhanceMs: Long = 0L,
     val imageEncodeMs: Long = 0L,
-    val geminiWaitMs: Long = 0L,
+    val backendWaitMs: Long = 0L,
     val pacingWaitMs: Long = 0L,
     val apiRequestsUsed: Int = 0,
     val retryCount: Int = 0,
     val rateLimit429Count: Int = 0,
     val fallbackSplitCount: Int = 0,
     val localPagesCount: Int = 0,
-    val geminiPagesCount: Int = 0,
+    val backendOcrPagesCount: Int = 0,
     val activeBatchSize: Int = 0,
     val modelId: String = "",
-    val isFreeTierPacing: Boolean = true
+    val engineName: String = ""
 )
 
 @JsonClass(generateAdapter = true)

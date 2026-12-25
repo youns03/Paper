@@ -17,7 +17,7 @@ import java.io.IOException
 import kotlin.math.max
 
 /**
- * Extracts a selectable PDF text layer without sending those pages to Gemini.
+ * Extracts a selectable PDF text layer without sending those pages to the backend OCR engine.
  *
  * Coordinates come from PDFBox TextPosition values in page display units. The extraction is
  * intentionally conservative: pages without a meaningful selectable text layer remain pending

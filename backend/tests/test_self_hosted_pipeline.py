@@ -297,8 +297,8 @@ class ReconstructionTests(unittest.TestCase):
         self.assertEqual(parsed["schema_version"], SCHEMA_VERSION_V2)
         self.assertEqual(parsed["pages"][0]["engine"], "paddleocr")
 
-    def test_100_and_200_page_checkpoint_simulation(self) -> None:
-        for count in (100, 200):
+    def test_50_100_and_200_page_checkpoint_simulation(self) -> None:
+        for count in (50, 100, 200):
             checkpoints: dict[int, dict] = {}
             for idx in range(count):
                 page = build_schema_v2_page(
@@ -327,6 +327,58 @@ class ReconstructionTests(unittest.TestCase):
             self.assertEqual(len(checkpoints), count)
             self.assertEqual(sorted(checkpoints.keys()), list(range(count)))
             self.assertEqual(checkpoints[count - 1]["elements"][0]["page_index"], count - 1)
+
+
+class ModelDirAndIndependenceTests(unittest.TestCase):
+    def test_paddle_model_dir_inspection(self) -> None:
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_dir = Path(tmp) / "does-not-exist"
+            eng_missing = PaddleOcrEngine(model_dir=missing_dir)
+            info_missing = eng_missing.inspect_model_dir()
+            self.assertFalse(info_missing["model_dir_present"])
+            self.assertFalse(info_missing["models_ready"])
+            self.assertEqual(info_missing["model_file_count"], 0)
+
+            populated = Path(tmp) / "models"
+            sub = populated / "arabic_rec"
+            sub.mkdir(parents=True)
+            (sub / "inference.pdmodel").write_bytes(b"weights-placeholder")
+            eng_ready = PaddleOcrEngine(model_dir=populated)
+            info_ready = eng_ready.inspect_model_dir()
+            self.assertTrue(info_ready["model_dir_present"])
+            self.assertTrue(info_ready["models_ready"])
+            self.assertEqual(info_ready["model_file_count"], 1)
+            self.assertGreater(info_ready["model_bytes"], 0)
+
+            prev = os.environ.get("PAPER_OFFLINE_MODELS")
+            try:
+                os.environ["PAPER_OFFLINE_MODELS"] = "1"
+                self.assertFalse(eng_missing.is_available())
+            finally:
+                if prev is None:
+                    os.environ.pop("PAPER_OFFLINE_MODELS", None)
+                else:
+                    os.environ["PAPER_OFFLINE_MODELS"] = prev
+
+    def test_zero_gemini_references_in_backend_app(self) -> None:
+        forbidden = (
+            "gemini",
+            "generativelanguage",
+            "google_generative_ai",
+            "google.generativeai",
+            "ocrprovidermode",
+        )
+        app_dir = BACKEND_ROOT / "app"
+        violations: list[str] = []
+        for py_file in sorted(app_dir.rglob("*.py")):
+            text = py_file.read_text(encoding="utf-8").lower()
+            for token in forbidden:
+                if token in text:
+                    violations.append(f"{py_file.relative_to(BACKEND_ROOT)}: {token}")
+        self.assertEqual(violations, [], f"Forbidden Gemini references found: {violations}")
 
 
 if __name__ == "__main__":

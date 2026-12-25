@@ -35,7 +35,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,11 +48,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.core.i18n.AppStrings
-import com.example.core.prefs.OcrProviderMode
 import com.example.core.prefs.UserPrefs
 import com.example.data.ai.BackendConnectionResult
-import com.example.data.ai.GeminiConnectionResult
-import com.example.data.ai.GeminiDocumentAiRepository
 import com.example.domain.model.AppLanguage
 import com.example.domain.model.ReconstructionMode
 import com.example.domain.model.TemplateCatalog
@@ -166,22 +162,12 @@ fun SettingsScreen(
     onLanguageChange: (AppLanguage) -> Unit,
     onThemeChange: (ThemePreference) -> Unit,
     onDefaultModeChange: (ReconstructionMode) -> Unit,
-    onOcrProviderModeChange: (OcrProviderMode) -> Unit = {},
     onBackendBaseUrlChange: suspend (String) -> Boolean = { false },
     onBackendApiTokenChange: suspend (String) -> Boolean = { false },
     onTestBackendConnection: suspend (String, String?) -> BackendConnectionResult = { _, _ ->
         BackendConnectionResult(false, "تعذّر اختبار اتصال خادم Paper.")
     },
-    onGeminiApiKeyChange: suspend (String) -> Boolean = { false },
-    onGeminiModelChange: (String) -> Unit = {},
-    onGeminiFreeTierModeChange: (Boolean) -> Unit = {},
-    onLoadGeminiModels: suspend (String) -> Result<List<String>> = {
-        Result.failure(IllegalStateException("تعذّر جلب قائمة النماذج."))
-    },
     onClearExportCache: () -> Unit = {},
-    onTestGeminiConnection: suspend (String, String?) -> GeminiConnectionResult = { _, _ ->
-        GeminiConnectionResult(false, "تعذّر اختبار اتصال Gemini.")
-    },
     modifier: Modifier = Modifier
 ) {
     val auditRows = listOf(
@@ -189,10 +175,10 @@ fun SettingsScreen(
         TechAuditRow("ImageEnhancer (Kotlin)", "Shadow leveling, contrast, sharpen", "Open internal module", "مجاني"),
         TechAuditRow("OOXML DOCX Builder", "Editable Word RTL export", "ECMA-376 / ZipOutputStream", "مجاني"),
         TechAuditRow("Paper FastAPI Backend (Self-Hosted)", "pdfplumber + pypdfium2 + SQLite checkpoints + Reconstruction", "MIT / BSD / Apache-2.0 (no PyMuPDF)", "استضافة ذاتية"),
-        TechAuditRow("PaddleOCR / PP-StructureV3 (اختياري)", "Arabic layout, reading order & merged-cell tables", "Apache-2.0 (code) — راجع تراخيص الأوزان", "استضافة ذاتية"),
+        TechAuditRow("PaddleOCR / PP-StructureV3 (المحرك الأساسي)", "Arabic layout, reading order & merged-cell tables", "Apache-2.0 (code) — راجع تراخيص الأوزان", "استضافة ذاتية"),
+        TechAuditRow("Tesseract OCR (احتياطي CPU)", "Fallback OCR for printed pages", "Apache-2.0", "استضافة ذاتية"),
         TechAuditRow("Jetpack Compose & Material 3", "Adaptive UI & RTL layout", "Apache-2.0", "مجاني"),
-        TechAuditRow("Room & DataStore", "Local projects, versions & prefs", "Apache-2.0", "مجاني"),
-        TechAuditRow("OkHttp + Gemini Developer API (انتقالي)", "خيار احتياطي انتقالي عبر Google AI Studio المجاني", "Apache-2.0 (client); Google Free Tier terms", "مجاني بحدود")
+        TechAuditRow("Room & DataStore", "Local projects, versions & prefs", "Apache-2.0", "مجاني")
     )
 
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -210,61 +196,35 @@ fun SettingsScreen(
             }
 
             item {
+                SelfHostedBackendSettingsCard(
+                    currentBaseUrl = prefs.backendBaseUrl,
+                    currentApiToken = prefs.backendApiToken,
+                    onSaveUrl = onBackendBaseUrlChange,
+                    onSaveToken = onBackendApiTokenChange,
+                    onTest = onTestBackendConnection
+                )
+            }
+
+            item {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surface,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                 ) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            "مزوّد التعرف الضوئي (OCR)",
-                            style = MaterialTheme.typography.titleMedium,
+                            "إعادة الصياغة والتدقيق التلقائي (مفتوح المصدر)",
+                            style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
                         Text(
-                            "يمكنك تشغيل المعالجة عبر خادم Paper الذاتي المستقل (دون أي اعتماد إلزامي على Gemini)، أو الإبقاء مؤقتًا على مفتاح Gemini المجاني أثناء فترة الانتقال.",
+                            "يعمل التطبيق حاليًا بمنظومة معالجة وOCR مستقلة بالكامل دون أي خدمات سحابية مغلقة. " +
+                                "إعادة الصياغة التلقائية معطّلة مؤقتًا لتفادي توليد نصوص غير موثوقة، ويمكن لاحقًا ربط خادم لغوي ذاتي الاستضافة مثل Ollama أو vLLM بنماذج مفتوحة المصدر (مثل Qwen أو Aya أو Llama).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            FilterChip(
-                                selected = prefs.ocrProviderMode == OcrProviderMode.SELF_HOSTED_BACKEND,
-                                onClick = { onOcrProviderModeChange(OcrProviderMode.SELF_HOSTED_BACKEND) },
-                                label = { Text("خادم Paper الذاتي") }
-                            )
-                            FilterChip(
-                                selected = prefs.ocrProviderMode == OcrProviderMode.GEMINI_FREE_TIER,
-                                onClick = { onOcrProviderModeChange(OcrProviderMode.GEMINI_FREE_TIER) },
-                                label = { Text("Gemini المجاني (انتقالي)") }
-                            )
-                        }
                     }
-                }
-            }
-
-            if (prefs.ocrProviderMode == OcrProviderMode.SELF_HOSTED_BACKEND) {
-                item {
-                    SelfHostedBackendSettingsCard(
-                        currentBaseUrl = prefs.backendBaseUrl,
-                        currentApiToken = prefs.backendApiToken,
-                        onSaveUrl = onBackendBaseUrlChange,
-                        onSaveToken = onBackendApiTokenChange,
-                        onTest = onTestBackendConnection
-                    )
-                }
-            } else {
-                item {
-                    GeminiApiSettingsCard(
-                        currentApiKey = prefs.geminiApiKey,
-                        currentModel = prefs.geminiModel,
-                        freeTierMode = prefs.geminiFreeTierMode,
-                        onSave = onGeminiApiKeyChange,
-                        onModelChange = onGeminiModelChange,
-                        onFreeTierModeChange = onGeminiFreeTierModeChange,
-                        onLoadModels = onLoadGeminiModels,
-                        onTest = onTestGeminiConnection
-                    )
                 }
             }
 
@@ -396,254 +356,6 @@ fun SettingsScreen(
     }
 }
 
-/**
- * Official Google AI Studio Free Tier (no billing) settings.
- * Each user supplies their own free key, stored encrypted locally with Android Keystore.
- */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun GeminiApiSettingsCard(
-    currentApiKey: String,
-    currentModel: String,
-    freeTierMode: Boolean,
-    onSave: suspend (String) -> Boolean,
-    onModelChange: (String) -> Unit,
-    onFreeTierModeChange: (Boolean) -> Unit,
-    onLoadModels: suspend (String) -> Result<List<String>>,
-    onTest: suspend (String, String?) -> GeminiConnectionResult
-) {
-    val scope = rememberCoroutineScope()
-    var keyText by remember(currentApiKey) { mutableStateOf(currentApiKey) }
-    var modelText by remember(currentModel) { mutableStateOf(currentModel) }
-    var availableModels by remember { mutableStateOf(GeminiDocumentAiRepository.SUPPORTED_MODELS) }
-    var showKey by remember { mutableStateOf(false) }
-    var isTesting by remember { mutableStateOf(false) }
-    var isLoadingModels by remember { mutableStateOf(false) }
-    var result by remember { mutableStateOf<GeminiConnectionResult?>(null) }
-
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-    ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text(
-                    "Gemini — Google AI Studio",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = MaterialTheme.colorScheme.secondaryContainer
-                ) {
-                    Text(
-                        text = "النسخة المجانية الرسمية • بدون فاتورة",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
-                }
-            }
-            Text(
-                "يعتمد التطبيق رسميًا على مفتاح Gemini المجاني من Google AI Studio دون ربط بطاقة أو تفعيل الفوترة. " +
-                    "يتصل التطبيق مباشرةً بـ Google عبر HTTPS، ولا يُضمَّن أي مفتاح داخل التطبيق أو الخادم.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(8.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-            ) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        "خطوات الحصول على المفتاح المجاني:",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        "1. افتح aistudio.google.com/app/apikey وسجّل بحساب Google.\n" +
-                            "2. أنشئ مفتاح API جديدًا دون ربط حساب فوترة.\n" +
-                            "3. الصق المفتاح أدناه ثم اضغط «حفظ المفتاح» و«اختبار المفتاح».",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            OutlinedTextField(
-                value = keyText,
-                onValueChange = { keyText = it; result = null },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("مفتاح Gemini المجاني (Google AI Studio)") },
-                singleLine = true,
-                visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
-                trailingIcon = {
-                    IconButton(onClick = { showKey = !showKey }) {
-                        Icon(
-                            imageVector = if (showKey) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                            contentDescription = if (showKey) "إخفاء المفتاح" else "إظهار المفتاح"
-                        )
-                    }
-                }
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "نموذج Gemini",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                OutlinedButton(
-                    onClick = {
-                        isLoadingModels = true
-                        result = null
-                        scope.launch {
-                            val loaded = onLoadModels(keyText.trim())
-                            loaded.onSuccess { list ->
-                                availableModels = list
-                                if (modelText !in list) {
-                                    val recommended = list.first()
-                                    modelText = recommended
-                                    onModelChange(recommended)
-                                }
-                                result = GeminiConnectionResult(
-                                    true,
-                                    "تم جلب ${list.size} نموذجًا متاحًا لمفتاحك دون استهلاك حصة التوليد اليومية."
-                                )
-                            }.onFailure { err ->
-                                result = GeminiConnectionResult(
-                                    false,
-                                    err.message ?: "تعذّر جلب قائمة النماذج."
-                                )
-                            }
-                            isLoadingModels = false
-                        }
-                    },
-                    enabled = keyText.isNotBlank() && !isLoadingModels
-                ) {
-                    Text(if (isLoadingModels) "جارٍ الجلب…" else "جلب النماذج المتاحة")
-                }
-            }
-            androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(availableModels) { modelId ->
-                    FilterChip(
-                        selected = modelText == modelId,
-                        onClick = {
-                            modelText = modelId
-                            onModelChange(modelId)
-                            result = null
-                        },
-                        label = { Text(modelId) }
-                    )
-                }
-            }
-            OutlinedTextField(
-                value = modelText,
-                onValueChange = {
-                    modelText = it
-                    onModelChange(it)
-                    result = null
-                },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("معرّف النموذج (يمكن تعديله)") },
-                singleLine = true
-            )
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text(
-                        "وضع الحصة المجانية (تنظيم الطلبات)",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        "يرسل صفحتين بكل طلب مع فاصل زمني هادئ (4.5 ثانية) لتقليل أخطاء الحد (429 RPM/RPD). تُستخرج النصوص الرقمية محليًا دون استهلاك أي حصة.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Switch(
-                    checked = freeTierMode,
-                    onCheckedChange = onFreeTierModeChange
-                )
-            }
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = {
-                        scope.launch {
-                            val saved = onSave(keyText.trim())
-                            result = GeminiConnectionResult(
-                                saved,
-                                if (saved) "تم حفظ مفتاح Gemini المجاني مشفرًا على هذا الجهاز." else "تعذّر حفظ المفتاح."
-                            )
-                        }
-                    },
-                    enabled = keyText.isNotBlank() && keyText.trim() != currentApiKey
-                ) { Text("حفظ المفتاح") }
-                OutlinedButton(
-                    onClick = {
-                        isTesting = true
-                        result = null
-                        scope.launch {
-                            result = runCatching { onTest(keyText.trim(), modelText.trim().ifBlank { null }) }
-                                .getOrElse { GeminiConnectionResult(false, it.message ?: "فشل اختبار Gemini.") }
-                            isTesting = false
-                        }
-                    },
-                    enabled = keyText.isNotBlank() && !isTesting
-                ) { Text(if (isTesting) "جارٍ الاختبار…" else "اختبار المفتاح") }
-                if (currentApiKey.isNotBlank()) {
-                    OutlinedButton(
-                        onClick = {
-                            keyText = ""
-                            scope.launch {
-                                val saved = onSave("")
-                                result = GeminiConnectionResult(
-                                    saved,
-                                    if (saved) "تم حذف المفتاح المحفوظ من هذا الجهاز." else "تعذّر حذف المفتاح."
-                                )
-                            }
-                        }
-                    ) { Text("حذف") }
-                }
-            }
-            Text(
-                "ملاحظة الخطة المجانية والخصوصية: تتجدد الحصة اليومية (RPD) منتصف الليل بتوقيت المحيط الهادئ. " +
-                    "حسب شروط Google للنسخة المجانية، قد تُراجع المدخلات أو تُستخدم لتحسين الخدمات؛ لذا تجنّب رفع مستندات سرية للغاية بمفتاح مجاني.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                "المفتاح مشفر محليًا عبر Android Keystore، لكن التشفير المحلي لا يضمن حماية مطلقة على جهاز مخترق أو بصلاحيات روت.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            result?.let { status ->
-                Text(
-                    status.message,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (status.success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
-                )
-            }
-        }
-    }
-}
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SelfHostedBackendSettingsCard(
@@ -681,7 +393,7 @@ private fun SelfHostedBackendSettingsCard(
                     color = MaterialTheme.colorScheme.secondaryContainer
                 ) {
                     Text(
-                        text = "بدون اعتماد على Gemini",
+                        text = "استضافة ذاتية مستقلة",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)

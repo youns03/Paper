@@ -19,12 +19,9 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.example.MainActivity
-import com.example.core.prefs.OcrProviderMode
 import com.example.core.prefs.UserPreferencesRepository
 import com.example.data.ai.AndroidNetworkMonitor
 import com.example.data.ai.BackendDocumentAiRepository
-import com.example.data.ai.GeminiDocumentAiRepository
-import com.example.data.ai.GeminiNetworkPolicy
 import com.example.data.local.AppDatabase
 import com.example.data.repository.ProjectRepository
 import com.example.domain.model.ProjectDocument
@@ -38,7 +35,7 @@ import kotlinx.coroutines.flow.first
  *
  * The source PDF and the latest ProjectDocument checkpoint are persisted before work is enqueued.
  * All projects share [GLOBAL_QUEUE_NAME] (APPEND_OR_REPLACE) so multiple jobs execute serially
- * instead of competing for the same Free Tier RPM quota or spiking device RAM.
+ * without spiking device RAM or saturating the self-hosted backend simultaneously.
  * A WorkManager retry reloads the document from Room and resumes at the first incomplete stage.
  */
 class DocumentProcessingWorker(
@@ -83,35 +80,29 @@ class DocumentProcessingWorker(
         internal fun isRetryableFailure(message: String): Boolean {
             val normalized = message.lowercase()
             val permanent = listOf(
-                "تم بلوغ حصة gemini",
-                "مفتاح gemini غير صالح",
-                "لا يملك صلاحية",
-                "رفض gemini الطلب (400)",
-                "النموذج المطلوب غير متاح",
-                "invalid api key",
-                "permission denied",
-                "daily quota",
-                "غير مشمول في النسخة المجانية",
-                "بدون فاتورة",
-                "limit: 0",
-                "تتجدد الحصة يوميًا",
-                "أهلية الموقع",
-                "user location is not supported",
-                "failed_precondition"
+                "عنوان خادم paper الذاتي غير مضاف",
+                "عنوان https صالح",
+                "عنوان الخادم غير صالح",
+                "رمز الوصول",
+                "paper_api_token",
+                "authentication required",
+                "unauthorized",
+                "http 401",
+                "http 403",
+                "http 400",
+                "http 413",
+                "http 422",
+                "محرك ocr غير جاهز",
+                "no ocr engine is available",
+                "permission denied"
             )
             if (permanent.any { normalized.contains(it) }) return false
 
             val transient = listOf(
-                "تعذّر الوصول إلى gemini",
-                "تعذّر الوصول إلى خادم google",
-                "فشل تحليل اسم النطاق",
                 "لا يوجد اتصال فعّال بالإنترنت",
                 "انتهت مهلة الاتصال",
                 "انتهت مهلة استجابة",
                 "انقطع الاتصال أثناء",
-                "طلبات gemini كثيرة",
-                "خدمة gemini مشغولة",
-                "خادم gemini مشغول",
                 "temporarily unavailable",
                 "unable to resolve host",
                 "no address associated with hostname",
@@ -131,6 +122,7 @@ class DocumentProcessingWorker(
                 "http 503",
                 "http 504",
                 "تعذّر الاتصال بخادم paper",
+                "توقف الاتصال بخادم paper",
                 "حدث خطأ شبكي أثناء",
                 "انتهت مهلة انتظار اكتمال التحليل على الخادم"
             )
@@ -145,19 +137,10 @@ class DocumentProcessingWorker(
         val database = AppDatabase.getInstance(applicationContext)
         val preferences = UserPreferencesRepository(applicationContext).prefsFlow.first()
         val networkMonitor = AndroidNetworkMonitor(applicationContext)
-        val aiRepository = if (preferences.ocrProviderMode == OcrProviderMode.SELF_HOSTED_BACKEND) {
-            BackendDocumentAiRepository(
-                baseUrlProvider = { preferences.backendBaseUrl },
-                apiTokenProvider = { preferences.backendApiToken }
-            )
-        } else {
-            GeminiDocumentAiRepository(
-                apiKeyProvider = { preferences.geminiApiKey },
-                modelProvider = { preferences.geminiModel },
-                freeTierModeProvider = { preferences.geminiFreeTierMode },
-                isNetworkAvailable = { networkMonitor.isCurrentlyOnline() }
-            )
-        }
+        val aiRepository = BackendDocumentAiRepository(
+            baseUrlProvider = { preferences.backendBaseUrl },
+            apiTokenProvider = { preferences.backendApiToken }
+        )
         val repository = ProjectRepository(applicationContext, database.projectDao(), aiRepository)
         val document: ProjectDocument = repository.loadDocument(projectId)
             ?: run {
@@ -235,7 +218,7 @@ class DocumentProcessingWorker(
                     ?: failedStage.message.ifBlank { "فشلت معالجة المستند." }
                 val shouldRetry = runAttemptCount < MAX_TRANSIENT_RETRIES && isRetryableFailure(failureMessage)
                 if (shouldRetry) {
-                    val waitMessage = "بانتظار استقرار الاتصال بـ Google — ستُستأنف تلقائيًا " +
+                    val waitMessage = "بانتظار استقرار الاتصال بخادم Paper — ستُستأنف تلقائيًا " +
                         "(محاولة ${runAttemptCount + 1}/$MAX_TRANSIENT_RETRIES). جميع الصفحات المكتملة محفوظة."
                     val waitingDoc = result.copy(
                         stages = result.stages.map { stage ->
@@ -301,20 +284,21 @@ class DocumentProcessingWorker(
             val latest = repository.loadDocument(projectId) ?: document
             val failedStageId = latest.stages.firstOrNull { it.status == StageStatus.RUNNING }?.id
                 ?: startFrom
-            val classified = GeminiNetworkPolicy.classifyThrowable(error, preferences.geminiApiKey)
+            val errorMessage = error.message?.takeIf { it.isNotBlank() }
+                ?: error.javaClass.simpleName.ifBlank { "تعذّر الاتصال بخادم Paper الذاتي." }
             val shouldRetry = runAttemptCount < MAX_TRANSIENT_RETRIES &&
-                (classified.retryable || isRetryableFailure(classified.userMessageAr))
+                isRetryableFailure(errorMessage)
             val updatedDoc = latest.copy(
                 stages = latest.stages.map { stage ->
                     if (stage.id == failedStageId) stage.copy(
                         status = if (shouldRetry) StageStatus.RUNNING else StageStatus.FAILED,
                         message = if (shouldRetry) {
-                            "بانتظار استقرار الاتصال بـ Google — ستُستأنف تلقائيًا " +
+                            "بانتظار استقرار الاتصال بخادم Paper — ستُستأنف تلقائيًا " +
                                 "(محاولة ${runAttemptCount + 1}/$MAX_TRANSIENT_RETRIES). جميع الصفحات المكتملة محفوظة."
                         } else {
                             "توقفت المعالجة. يمكنك استئنافها من هذه المرحلة دون فقدان الصفحات المكتملة."
                         },
-                        errorDetail = classified.userMessageAr
+                        errorDetail = errorMessage
                     ) else stage
                 }
             )
@@ -328,7 +312,7 @@ class DocumentProcessingWorker(
                     text = "توقفت المعالجة — افتح التطبيق لمراجعة السبب والاستئناف.",
                     isError = true
                 )
-                Result.failure(workDataOf(KEY_ERROR to classified.userMessageAr))
+                Result.failure(workDataOf(KEY_ERROR to errorMessage))
             }
         } finally {
             networkMonitor.dispose()

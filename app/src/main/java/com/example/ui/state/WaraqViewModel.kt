@@ -12,14 +12,11 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.workDataOf
-import com.example.core.prefs.OcrProviderMode
 import com.example.core.prefs.UserPreferencesRepository
 import com.example.core.prefs.UserPrefs
 import com.example.data.ai.AndroidNetworkMonitor
 import com.example.data.ai.BackendConnectionResult
 import com.example.data.ai.BackendDocumentAiRepository
-import com.example.data.ai.GeminiDocumentAiRepository
-import com.example.data.ai.GeminiConnectionResult
 import com.example.data.local.AppDatabase
 import com.example.data.pdf.PdfInspectionResult
 import com.example.data.quality.QualityEngine
@@ -90,43 +87,21 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     val isOnline: StateFlow<Boolean> = networkMonitor.isOnline
 
     @Volatile
-    private var currentGeminiApiKey: String = ""
-    @Volatile
-    private var currentGeminiModel: String = GeminiDocumentAiRepository.DEFAULT_MODEL
-    @Volatile
-    private var currentGeminiFreeTierMode: Boolean = true
-    @Volatile
-    private var currentOcrProviderMode: OcrProviderMode = OcrProviderMode.GEMINI_FREE_TIER
-    @Volatile
     private var currentBackendBaseUrl: String = ""
     @Volatile
     private var currentBackendApiToken: String = ""
 
-    private val aiRepo = GeminiDocumentAiRepository(
-        apiKeyProvider = { currentGeminiApiKey },
-        modelProvider = { currentGeminiModel },
-        freeTierModeProvider = { currentGeminiFreeTierMode },
-        isNetworkAvailable = { networkMonitor.isCurrentlyOnline() }
-    )
     private val backendAiRepo = BackendDocumentAiRepository(
         baseUrlProvider = { currentBackendBaseUrl },
         apiTokenProvider = { currentBackendApiToken }
     )
-    private val repo = ProjectRepository(application, db.projectDao(), aiRepo)
+    private val repo = ProjectRepository(application, db.projectDao(), backendAiRepo)
 
     val isLiveAiConnected: Boolean
-        get() = if (currentOcrProviderMode == OcrProviderMode.SELF_HOSTED_BACKEND) {
-            backendAiRepo.isLiveAiConnected
-        } else {
-            aiRepo.isLiveAiConnected
-        }
+        get() = backendAiRepo.isLiveAiConnected
 
     val aiStatusNotice: String
-        get() = if (currentOcrProviderMode == OcrProviderMode.SELF_HOSTED_BACKEND) {
-            backendAiRepo.statusNotice
-        } else {
-            aiRepo.statusNotice
-        }
+        get() = backendAiRepo.statusNotice
 
     val userPrefs: StateFlow<UserPrefs> = prefsRepo.prefsFlow.stateIn(
         viewModelScope,
@@ -140,10 +115,6 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             prefsRepo.prefsFlow.collect { prefs ->
-                currentGeminiApiKey = prefs.geminiApiKey
-                currentGeminiModel = prefs.geminiModel
-                currentGeminiFreeTierMode = prefs.geminiFreeTierMode
-                currentOcrProviderMode = prefs.ocrProviderMode
                 currentBackendBaseUrl = prefs.backendBaseUrl
                 currentBackendApiToken = prefs.backendApiToken
             }
@@ -257,40 +228,6 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { prefsRepo.setDefaultTemplate(templateId) }
     }
 
-    /** Saves the Gemini key using Android Keystore-backed encryption. */
-    suspend fun setGeminiApiKey(rawKey: String): Boolean {
-        val saved = prefsRepo.setGeminiApiKey(rawKey)
-        if (saved) currentGeminiApiKey = rawKey.trim()
-        return saved
-    }
-
-    fun setGeminiModel(model: String) {
-        val cleaned = model.trim().removePrefix("models/")
-            .ifBlank { GeminiDocumentAiRepository.DEFAULT_MODEL }
-        currentGeminiModel = cleaned
-        viewModelScope.launch { prefsRepo.setGeminiModel(cleaned) }
-    }
-
-    fun setGeminiFreeTierMode(enabled: Boolean) {
-        currentGeminiFreeTierMode = enabled
-        viewModelScope.launch { prefsRepo.setGeminiFreeTierMode(enabled) }
-    }
-
-    /** Zero-quota catalog lookup of Gemini models available to the user's Free Tier key. */
-    suspend fun loadAvailableGeminiModels(candidateKey: String): Result<List<String>> =
-        aiRepo.loadAvailableModels(candidateKey)
-
-    /** Tests the exact key and model currently entered in Settings with a real Gemini request. */
-    suspend fun testGeminiConnection(
-        candidateKey: String,
-        candidateModel: String? = null
-    ): GeminiConnectionResult = aiRepo.testConnection(candidateKey, candidateModel ?: currentGeminiModel)
-
-    fun setOcrProviderMode(mode: OcrProviderMode) {
-        currentOcrProviderMode = mode
-        viewModelScope.launch { prefsRepo.setOcrProviderMode(mode) }
-    }
-
     suspend fun setBackendBaseUrl(rawUrl: String): Boolean {
         val saved = prefsRepo.setBackendBaseUrl(rawUrl)
         if (saved) currentBackendBaseUrl = rawUrl.trim()
@@ -389,8 +326,6 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             // Wait for DataStore's first emission to avoid a false unconfigured state.
             val latestPrefs = prefsRepo.prefsFlow.first()
-            currentGeminiApiKey = latestPrefs.geminiApiKey
-            currentOcrProviderMode = latestPrefs.ocrProviderMode
             currentBackendBaseUrl = latestPrefs.backendBaseUrl
             currentBackendApiToken = latestPrefs.backendApiToken
             _bannerMessage.value = null
@@ -521,8 +456,8 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
                     .addTag(projectTag)
                     .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
                     .build()
-                // Global serialized queue ensures multiple projects never compete for the same
-                // Gemini Free Tier RPM quota or spike device memory simultaneously.
+                // Global serialized queue ensures multiple projects never overload the backend
+                // or spike device memory simultaneously.
                 wm.enqueueUniqueWork(
                     DocumentProcessingWorker.GLOBAL_QUEUE_NAME,
                     ExistingWorkPolicy.APPEND_OR_REPLACE,
@@ -956,7 +891,7 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         protectedTermsCsv: String
     ) {
         if (!isLiveAiConnected) {
-            _bannerMessage.value = aiRepo.statusNotice
+            _bannerMessage.value = backendAiRepo.statusNotice
             return
         }
         viewModelScope.launch {
@@ -980,7 +915,7 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: Exception) {
                 _bannerMessage.value = error.localizedMessage
                     ?.takeIf { it.isNotBlank() }
-                    ?: "تعذّرت إعادة الصياغة عبر Gemini. تحقق من الاتصال والحصة ثم أعد المحاولة."
+                    ?: "إعادة الصياغة التلقائية غير مفعّلة على خادم Paper الذاتي بعد."
             } finally {
                 _isRewriting.value = false
             }

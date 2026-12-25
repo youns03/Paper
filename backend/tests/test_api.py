@@ -275,7 +275,11 @@ def test_versioned_contract_and_cancelled_job(tmp_path: Path) -> None:
     app = create_app(tmp_path / "server-data")
 
     with TestClient(app) as client:
-        assert client.get("/ready").json() == {"status": "ready", "database": "ok"}
+        ready = client.get("/ready").json()
+        assert ready["status"] == "ready"
+        assert ready["database"] == "ok"
+        assert "ocr_engine" in ready
+        assert "ready_for_scanned_ocr" in ready
 
         with source.open("rb") as pdf:
             response = client.post(

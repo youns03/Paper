@@ -3,7 +3,6 @@ package com.example.core.prefs
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
-import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -71,16 +70,6 @@ private fun isPrivateLanHost(host: String): Boolean {
 /** True when [url] is usable for backend calls (passes [normalizeBackendBaseUrl]). */
 fun isUsableBackendBaseUrl(url: String): Boolean = normalizeBackendBaseUrl(url) != null
 
-/**
- * Feature flag controlling Stage 4 OCR routing.
- * Keeping [GEMINI_FREE_TIER] intact behind this flag ensures zero disruption
- * until the self-hosted backend passes Arabic benchmark acceptance gates.
- */
-enum class OcrProviderMode {
-    GEMINI_FREE_TIER,
-    SELF_HOSTED_BACKEND
-}
-
 data class UserPrefs(
     val language: AppLanguage = AppLanguage.AR,
     val theme: ThemePreference = ThemePreference.LIGHT,
@@ -89,15 +78,7 @@ data class UserPrefs(
     /** Normalized backend base URL (always ends with `/`); see [normalizeBackendBaseUrl]. */
     val backendBaseUrl: String = DEFAULT_BACKEND_BASE_URL,
     /** Decrypted in memory only; encrypted with Android Keystore at rest. */
-    val backendApiToken: String = "",
-    /** Gemini key decrypted only in app memory; encrypted at rest using Android Keystore. */
-    val geminiApiKey: String = "",
-    /** User-selectable Gemini model ID used for OCR and rewrite calls. */
-    val geminiModel: String = com.example.data.ai.GeminiDocumentAiRepository.DEFAULT_MODEL,
-    /** Official Google AI Studio Free Tier pacing mode (no billing): spaces out OCR batches to protect RPM/RPD. */
-    val geminiFreeTierMode: Boolean = true,
-    /** Feature flag selecting between self-hosted Paper backend and Gemini Free Tier. */
-    val ocrProviderMode: OcrProviderMode = OcrProviderMode.GEMINI_FREE_TIER
+    val backendApiToken: String = ""
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -108,10 +89,6 @@ class UserPreferencesRepository(private val context: Context) {
         val DEFAULT_TEMPLATE = stringPreferencesKey("default_template")
         val BACKEND_BASE_URL = stringPreferencesKey("backend_base_url")
         val BACKEND_API_TOKEN = stringPreferencesKey("backend_api_token_encrypted")
-        val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key_encrypted")
-        val GEMINI_MODEL = stringPreferencesKey("gemini_model_id")
-        val GEMINI_FREE_TIER_MODE = booleanPreferencesKey("gemini_free_tier_mode")
-        val OCR_PROVIDER_MODE = stringPreferencesKey("ocr_provider_mode")
     }
 
     val prefsFlow: Flow<UserPrefs> = context.dataStore.data.map { p ->
@@ -129,14 +106,7 @@ class UserPreferencesRepository(private val context: Context) {
             backendBaseUrl = p[Keys.BACKEND_BASE_URL]
                 ?.let { normalizeBackendBaseUrl(it) }
                 ?: DEFAULT_BACKEND_BASE_URL,
-            backendApiToken = BackendTokenCipher.decrypt(p[Keys.BACKEND_API_TOKEN]),
-            geminiApiKey = BackendTokenCipher.decrypt(p[Keys.GEMINI_API_KEY]),
-            geminiModel = p[Keys.GEMINI_MODEL]?.trim()?.ifBlank { null }
-                ?: com.example.data.ai.GeminiDocumentAiRepository.DEFAULT_MODEL,
-            geminiFreeTierMode = p[Keys.GEMINI_FREE_TIER_MODE] ?: true,
-            ocrProviderMode = p[Keys.OCR_PROVIDER_MODE]?.let {
-                runCatching { OcrProviderMode.valueOf(it) }.getOrNull()
-            } ?: OcrProviderMode.GEMINI_FREE_TIER
+            backendApiToken = BackendTokenCipher.decrypt(p[Keys.BACKEND_API_TOKEN])
         )
     }
 
@@ -177,38 +147,5 @@ class UserPreferencesRepository(private val context: Context) {
                 }
             }
         }.isSuccess
-    }
-
-    /** Stores or clears the user's Gemini Developer API key encrypted at rest. */
-    suspend fun setGeminiApiKey(rawKey: String): Boolean {
-        return runCatching {
-            context.dataStore.edit { preferences ->
-                if (rawKey.isBlank()) preferences.remove(Keys.GEMINI_API_KEY)
-                else preferences[Keys.GEMINI_API_KEY] = BackendTokenCipher.encrypt(rawKey.trim())
-            }
-        }.isSuccess
-    }
-
-    /** Stores the selected Gemini model ID (resets to default when blank). */
-    suspend fun setGeminiModel(rawModel: String) {
-        val cleaned = rawModel.trim().removePrefix("models/")
-            .ifBlank { com.example.data.ai.GeminiDocumentAiRepository.DEFAULT_MODEL }
-        context.dataStore.edit { preferences ->
-            preferences[Keys.GEMINI_MODEL] = cleaned
-        }
-    }
-
-    /** Enables or disables Google AI Studio Free Tier request pacing (enabled by default). */
-    suspend fun setGeminiFreeTierMode(enabled: Boolean) {
-        context.dataStore.edit { preferences ->
-            preferences[Keys.GEMINI_FREE_TIER_MODE] = enabled
-        }
-    }
-
-    /** Switches Stage 4 OCR between the self-hosted backend and Gemini Free Tier. */
-    suspend fun setOcrProviderMode(mode: OcrProviderMode) {
-        context.dataStore.edit { preferences ->
-            preferences[Keys.OCR_PROVIDER_MODE] = mode.name
-        }
     }
 }
