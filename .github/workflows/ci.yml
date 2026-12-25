@@ -63,13 +63,14 @@ jobs:
             echo "Gradle attempt $attempt failed; retrying in 20s..."
             sleep 20
           done
-      # The debug build type references ${rootDir}/debug.keystore, which is
-      # gitignored and absent on CI runners; generate a throwaway one.
-      - name: Generate debug keystore
+      # Restore the same shared DEBUG certificate on every runner/build.
+      # This key is intentionally for debug APKs only; release signing remains separate.
+      - name: Restore stable shared debug keystore
         run: |
-          keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey \
-            -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android \
-            -dname "CN=Android Debug,O=Android,C=US"
+          test -s .github/keys/paper-debug.keystore.b64
+          base64 --decode .github/keys/paper-debug.keystore.b64 > debug.keystore
+          keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null
+          echo "Stable Paper debug signing key restored and validated."
       - name: Assemble debug APK
         run: |
           for attempt in 1 2 3; do
