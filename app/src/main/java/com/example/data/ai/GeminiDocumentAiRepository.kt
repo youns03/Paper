@@ -64,12 +64,25 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
         val key = candidateKey.trim()
         if (key.isBlank()) return GeminiConnectionResult(false, "أدخل مفتاح Gemini أولاً.")
         return try {
+            val models = fetchAvailableModels(key)
+            if (DEFAULT_MODEL !in models) {
+                return GeminiConnectionResult(
+                    false,
+                    "المفتاح وصل إلى Gemini، لكن النموذج ${DEFAULT_MODEL} غير ظاهر ضمن النماذج المتاحة لهذا المشروع. " +
+                        "لم نبدأ معالجة الملف. اختر نموذجًا متاحًا أو تحقق من صلاحيات المشروع."
+                )
+            }
             val text = post(key, JSONArray().put(
                 JSONObject().put("type", "text").put("text", "Reply with exactly: PAPER_GEMINI_OK")
             ))
             if (text.contains("PAPER_GEMINI_OK", true)) {
-                GeminiConnectionResult(true, "اتصال Gemini ناجح والمفتاح صالح مع النموذج ${DEFAULT_MODEL}.")
-            } else GeminiConnectionResult(false, "وصل الرد من Gemini، لكن تعذّر التحقق من صيغة الاختبار.")
+                GeminiConnectionResult(
+                    true,
+                    "نجح الاختبار الكامل: المفتاح مقبول، والنموذج ${DEFAULT_MODEL} متاح، وطلب توليد نص حقيقي يعمل."
+                )
+            } else {
+                GeminiConnectionResult(false, "وصل الرد من Gemini، لكن تعذّر التحقق من صيغة الاختبار.")
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -88,6 +101,18 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
         val result = pages.toMutableList()
         val pending = pages.filterNot { it.ocrCompleted }
         var completed = pages.count { it.ocrCompleted }
+        if (pending.isEmpty()) return result
+
+        // Fail before uploading any page images if the account, region, or model
+        // is not currently allowed to use the Gemini Developer API.
+        val availableModels = fetchAvailableModels(key)
+        if (DEFAULT_MODEL !in availableModels) {
+            throw IOException(
+                "المفتاح صالح، لكن النموذج ${DEFAULT_MODEL} غير متاح لهذا المشروع حاليًا. " +
+                    "لم تُرسل صور الصفحات إلى Gemini. تحقق من قائمة النماذج والصلاحيات."
+            )
+        }
+
         for (batch in pending.chunked(BATCH_SIZE)) {
             val input = JSONArray().put(
                 JSONObject().put("type", "text").put("text", ocrPrompt(batch, selectedLanguages))
@@ -299,6 +324,44 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
             if (!resized.compress(Bitmap.CompressFormat.JPEG,91,stream)) throw IOException("تعذّر ضغط صورة الصفحة.")
             Base64.encodeToString(stream.toByteArray(),Base64.NO_WRAP)
         } finally { resized.recycle() }
+    }
+
+    /**
+     * Lightweight, non-generative preflight. It detects account/location/API
+     * eligibility failures and model availability before any document image
+     * is uploaded. A successful catalog request is not treated as proof that
+     * generation works; the settings test also performs a tiny generation.
+     */
+    private suspend fun fetchAvailableModels(key: String): Set<String> {
+        val request = Request.Builder()
+            .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000")
+            .header("x-goog-api-key", key)
+            .header("Content-Type", "application/json")
+            .get()
+            .build()
+
+        return try {
+            withContext(kotlinx.coroutines.Dispatchers.IO) {
+                http.newCall(request).execute().use { response ->
+                    val raw = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        throw GeminiHttpException(response.code, response.header("Retry-After"), raw)
+                    }
+                    val models = JSONObject(raw).optJSONArray("models")
+                        ?: throw IOException("لم تُرجع Gemini قائمة النماذج المتاحة.")
+                    buildSet {
+                        for (index in 0 until models.length()) {
+                            val name = models.optJSONObject(index)?.optString("name").orEmpty()
+                            if (name.isNotBlank()) add(name.removePrefix("models/"))
+                        }
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: GeminiHttpException) {
+            throw IOException(error.userMessage(), error)
+        }
     }
 
     private suspend fun post(
