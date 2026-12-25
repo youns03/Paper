@@ -98,7 +98,9 @@ import com.example.domain.model.TemplateCatalog
 import com.example.domain.model.TemplateId
 import com.example.domain.model.TextDirection
 import com.example.ui.components.AiPlaceholderNoticeBanner
+import com.example.ui.components.BlockVerificationReviewPanel
 import com.example.ui.components.ConfidenceBadge
+import com.example.ui.components.VerificationStatusPill
 import com.example.ui.components.formatTimestamp
 import com.example.ui.theme.StudioSuccess
 import com.example.ui.theme.StudioWarning
@@ -348,6 +350,16 @@ fun EditorScreen(
                                                     onMoveUp = { onMoveBlock(block.id, -1) },
                                                     onMoveDown = { onMoveBlock(block.id, 1) },
                                                     onAiRewrite = { onOpenAiRewrite(block) },
+                                                    onAcceptReviewText = { chosen ->
+                                                        onUpdateBlock(block.id) {
+                                                            it.copy(text = chosen, isVerified = true)
+                                                        }
+                                                    },
+                                                    onMarkVerified = {
+                                                        onUpdateBlock(block.id) {
+                                                            it.copy(isVerified = true)
+                                                        }
+                                                    },
                                                     onInspect = {
                                                         onSelectBlock(block.id)
                                                         if (!isWide) showInspectorSheet = true
@@ -662,6 +674,8 @@ private fun EditableBlockCard(
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
     onAiRewrite: () -> Unit,
+    onAcceptReviewText: (String) -> Unit,
+    onMarkVerified: () -> Unit,
     onInspect: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -878,6 +892,7 @@ private fun EditableBlockCard(
                         color = MaterialTheme.colorScheme.primary
                     )
                     ConfidenceBadge(block.confidence)
+                    VerificationStatusPill(block.verificationStatus, block.engineSource)
                     if (block.isVerified) {
                         Icon(Icons.Outlined.Verified, contentDescription = null, tint = StudioSuccess, modifier = Modifier.size(14.dp))
                     }
@@ -906,6 +921,12 @@ private fun EditableBlockCard(
                     }
                 }
             }
+            BlockVerificationReviewPanel(
+                block = block,
+                onAcceptText = onAcceptReviewText,
+                onMarkVerified = onMarkVerified,
+                modifier = Modifier.padding(top = 6.dp)
+            )
         }
     }
 }

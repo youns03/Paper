@@ -9,6 +9,18 @@ import com.example.domain.model.EnhancementOptions
 import kotlin.math.max
 import kotlin.math.min
 
+data class ImageQualityMetrics(
+    val qualityScore: Float,
+    val sharpnessScore: Float,
+    val contrastScore: Float,
+    val backgroundUniformity: Float,
+    val inkDensity: Float,
+    val estimatedSkewDeg: Float,
+    val isBlurry: Boolean,
+    val isLowContrast: Boolean,
+    val isBlank: Boolean
+)
+
 /**
  * Non-destructive on-device page image enhancement pipeline.
  *
@@ -18,10 +30,27 @@ import kotlin.math.min
  */
 object ImageEnhancer {
 
-    fun enhance(source: Bitmap, options: EnhancementOptions): Bitmap {
-        val needsRotation = options.rotationDeg != 0 || options.deskewDeg != 0f
+    fun enhance(source: Bitmap, options: EnhancementOptions): Bitmap =
+        enhanceWithMetrics(source, options).first
+
+    /**
+     * Enhances [source] and returns both the enhanced bitmap and measured [ImageQualityMetrics]
+     * so downstream OCR verification can distinguish poor image quality from engine disagreement.
+     */
+    fun enhanceWithMetrics(
+        source: Bitmap,
+        options: EnhancementOptions,
+        autoDeskew: Boolean = true
+    ): Pair<Bitmap, ImageQualityMetrics> {
+        val detectedSkew = if (autoDeskew && options.deskewDeg == 0f) {
+            estimateSkewAngleDeg(source)
+        } else {
+            options.deskewDeg
+        }
+        val effectiveDeskew = if (kotlin.math.abs(detectedSkew) >= 0.4f) detectedSkew else 0f
+        val needsRotation = options.rotationDeg != 0 || effectiveDeskew != 0f
         val rotated = if (needsRotation) {
-            rotateBitmap(source, options.rotationDeg + options.deskewDeg)
+            rotateBitmap(source, options.rotationDeg + effectiveDeskew)
         } else {
             source
         }
@@ -51,9 +80,264 @@ object ImageEnhancer {
             applyGentleSharpenInPlace(pixels, width, height)
         }
 
+        val metrics = assessPixelsQuality(pixels, width, height, effectiveDeskew)
+        val output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        output.setPixels(pixels, 0, width, 0, 0, width, height)
+        return output to metrics
+    }
+
+    /**
+     * Produces a secondary enhanced image variant for retrying uncertain OCR regions:
+     * gentle grayscale + mild background leveling + isolated 1px speckle suppression
+     * (never eroding 2x2+ Arabic dots or diacritics).
+     */
+    fun createRetryVariant(source: Bitmap, preserveDiacritics: Boolean = true): Bitmap {
+        val width = source.width
+        val height = source.height
+        val pixels = IntArray(width * height)
+        source.getPixels(pixels, 0, width, 0, 0, width, height)
+
+        normalizeShadows(pixels, width, height)
+        applyAdaptiveLocalContrast(pixels, width, height, preserveDiacritics)
+        if (width > 2 && height > 2) {
+            removeIsolatedSinglePixelSpeckles(pixels, width, height)
+        }
+
         val output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         output.setPixels(pixels, 0, width, 0, 0, width, height)
         return output
+    }
+
+    fun assessQuality(bitmap: Bitmap, estimatedSkewDeg: Float = 0f): ImageQualityMetrics {
+        val w = bitmap.width
+        val h = bitmap.height
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        return assessPixelsQuality(pixels, w, h, estimatedSkewDeg)
+    }
+
+    /**
+     * Estimates mild page skew angle (-8°..+8°) by maximizing variance of horizontal
+     * dark-pixel projection profiles on a downsampled grayscale grid.
+     */
+    fun estimateSkewAngleDeg(source: Bitmap): Float {
+        val maxSide = 360
+        val scale = min(1f, maxSide.toFloat() / max(source.width, source.height).coerceAtLeast(1))
+        val w = max(64, (source.width * scale).toInt())
+        val h = max(64, (source.height * scale).toInt())
+        val small = if (w == source.width && h == source.height) source else {
+            Bitmap.createScaledBitmap(source, w, h, true)
+        }
+        val pixels = IntArray(w * h)
+        small.getPixels(pixels, 0, w, 0, 0, w, h)
+        if (small !== source) small.recycle()
+
+        // Precompute sparse dark-pixel coordinates for fast angle projection scoring.
+        val darkX = ArrayList<Int>(4096)
+        val darkY = ArrayList<Int>(4096)
+        val step = if (w * h > 80_000) 2 else 1
+        var y = 0
+        while (y < h) {
+            val rowOff = y * w
+            var x = 0
+            while (x < w) {
+                val p = pixels[rowOff + x]
+                val lum = (((p shr 16) and 0xFF) * 77 + ((p shr 8) and 0xFF) * 150 + (p and 0xFF) * 29) shr 8
+                if (lum < 155) {
+                    darkX.add(x - w / 2)
+                    darkY.add(y - h / 2)
+                }
+                x += step
+            }
+            y += step
+        }
+        if (darkX.size < 120) return 0f
+
+        var bestAngle = 0f
+        var bestScore = -1.0
+        val maxBins = h + w
+        val halfBins = maxBins / 2
+        val bins = IntArray(maxBins)
+
+        var angle = -8.0
+        while (angle <= 8.0) {
+            val rad = Math.toRadians(angle)
+            val sinA = kotlin.math.sin(rad)
+            val cosA = kotlin.math.cos(rad)
+            bins.fill(0)
+            for (i in darkX.indices) {
+                val yRot = (darkX[i] * sinA + darkY[i] * cosA).toInt() + halfBins
+                if (yRot in 0 until maxBins) bins[yRot]++
+            }
+            var sumSq = 0.0
+            for (i in 1 until maxBins) {
+                val diff = (bins[i] - bins[i - 1]).toDouble()
+                sumSq += diff * diff
+            }
+            if (sumSq > bestScore) {
+                bestScore = sumSq
+                bestAngle = angle.toFloat()
+            }
+            angle += 0.5
+        }
+        // Only apply deskew when the detected skew is clearly distinct from 0°.
+        return if (kotlin.math.abs(bestAngle) >= 0.5f) -bestAngle else 0f
+    }
+
+    private fun assessPixelsQuality(
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        skewDeg: Float
+    ): ImageQualityMetrics {
+        if (w < 8 || h < 8 || pixels.isEmpty()) {
+            return ImageQualityMetrics(0f, 0f, 0f, 0f, 0f, skewDeg, true, true, true)
+        }
+        val strideX = max(1, w / 160)
+        val strideY = max(1, h / 200)
+        var dark = 0
+        var total = 0
+        var sumLum = 0L
+        var sumLumSq = 0L
+        var gradSum = 0L
+        var gradCount = 0
+
+        var y = 1
+        while (y < h - 1) {
+            val rowOff = y * w
+            var x = 1
+            while (x < w - 1) {
+                val p = pixels[rowOff + x]
+                val lum = (((p shr 16) and 0xFF) * 77 + ((p shr 8) and 0xFF) * 150 + (p and 0xFF) * 29) shr 8
+                val pR = pixels[rowOff + x + 1]
+                val lumR = (((pR shr 16) and 0xFF) * 77 + ((pR shr 8) and 0xFF) * 150 + (pR and 0xFF) * 29) shr 8
+                val pD = pixels[rowOff + w + x]
+                val lumD = (((pD shr 16) and 0xFF) * 77 + ((pD shr 8) and 0xFF) * 150 + (pD and 0xFF) * 29) shr 8
+                val edge = kotlin.math.abs(lum - lumR) + kotlin.math.abs(lum - lumD)
+                gradSum += edge.toLong()
+                gradCount++
+                sumLum += lum.toLong()
+                sumLumSq += (lum * lum).toLong()
+                if (lum < 175) dark++
+                total++
+                x += strideX
+            }
+            y += strideY
+        }
+
+        val safeTotal = total.coerceAtLeast(1)
+        val meanLum = sumLum.toFloat() / safeTotal
+        val variance = (sumLumSq.toFloat() / safeTotal - meanLum * meanLum).coerceAtLeast(0f)
+        val stdDev = kotlin.math.sqrt(variance)
+        val inkDensity = dark.toFloat() / safeTotal
+        val meanGrad = gradSum.toFloat() / gradCount.coerceAtLeast(1)
+
+        val sharpness = (meanGrad / 24f).coerceIn(0f, 1f)
+        val contrast = (stdDev / 64f).coerceIn(0f, 1f)
+        val bgUniformity = (1f - kotlin.math.abs(220f - meanLum) / 140f).coerceIn(0f, 1f)
+        val isBlank = inkDensity < 0.0005f
+        val isBlurry = !isBlank && sharpness < 0.24f
+        val isLowContrast = !isBlank && contrast < 0.28f
+        val skewPenalty = (kotlin.math.abs(skewDeg) / 15f).coerceIn(0f, 0.2f)
+        val composite = if (isBlank) 1f else {
+            (sharpness * 0.45f + contrast * 0.35f + bgUniformity * 0.20f - skewPenalty)
+                .coerceIn(0f, 1f)
+        }
+        return ImageQualityMetrics(
+            qualityScore = composite,
+            sharpnessScore = sharpness,
+            contrastScore = contrast,
+            backgroundUniformity = bgUniformity,
+            inkDensity = inkDensity,
+            estimatedSkewDeg = skewDeg,
+            isBlurry = isBlurry,
+            isLowContrast = isLowContrast,
+            isBlank = isBlank
+        )
+    }
+
+    private fun applyAdaptiveLocalContrast(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        preserveDiacritics: Boolean
+    ) {
+        val block = max(16, min(width, height) / 24)
+        val cols = (width + block - 1) / block
+        val rows = (height + block - 1) / block
+        val localMean = IntArray(cols * rows)
+
+        for (r in 0 until rows) {
+            val y0 = r * block
+            val y1 = min(height, y0 + block)
+            for (c in 0 until cols) {
+                val x0 = c * block
+                val x1 = min(width, x0 + block)
+                var sum = 0L
+                var count = 0
+                var y = y0
+                while (y < y1) {
+                    val off = y * width
+                    var x = x0
+                    while (x < x1) {
+                        val p = pixels[off + x]
+                        val lum = (((p shr 16) and 0xFF) * 77 + ((p shr 8) and 0xFF) * 150 + (p and 0xFF) * 29) shr 8
+                        sum += lum.toLong()
+                        count++
+                        x += 2
+                    }
+                    y += 2
+                }
+                localMean[r * cols + c] = (sum / count.coerceAtLeast(1)).toInt()
+            }
+        }
+
+        // Soft Sauvola-like tone stretch that preserves anti-aliased edges and Arabic diacritics.
+        val darkOffset = if (preserveDiacritics) 18 else 26
+        for (y in 0 until height) {
+            val rOff = (y / block).coerceAtMost(rows - 1) * cols
+            val rowOff = y * width
+            for (x in 0 until width) {
+                val p = pixels[rowOff + x]
+                val lum = (((p shr 16) and 0xFF) * 77 + ((p shr 8) and 0xFF) * 150 + (p and 0xFF) * 29) shr 8
+                val mean = localMean[rOff + (x / block).coerceAtMost(cols - 1)]
+                val out = when {
+                    lum >= mean - 8 -> 255
+                    lum <= mean - darkOffset - 45 -> 0
+                    else -> {
+                        val span = (darkOffset + 37).coerceAtLeast(1)
+                        (((lum - (mean - darkOffset - 45)) * 255) / span).coerceIn(0, 255)
+                    }
+                }
+                pixels[rowOff + x] = OPAQUE_BLACK or (out shl 16) or (out shl 8) or out
+            }
+        }
+    }
+
+    /**
+     * Suppresses strictly isolated 1-pixel dark dust dots surrounded by 8 bright neighbors,
+     * leaving real Arabic dots (which span multiple pixels) and diacritics untouched.
+     */
+    private fun removeIsolatedSinglePixelSpeckles(pixels: IntArray, w: Int, h: Int) {
+        for (y in 1 until h - 1) {
+            val rowOff = y * w
+            for (x in 1 until w - 1) {
+                val c = pixels[rowOff + x] and 0xFF
+                if (c > 110) continue
+                val brightNeighbors =
+                    (if ((pixels[rowOff - w + x - 1] and 0xFF) > 210) 1 else 0) +
+                        (if ((pixels[rowOff - w + x] and 0xFF) > 210) 1 else 0) +
+                        (if ((pixels[rowOff - w + x + 1] and 0xFF) > 210) 1 else 0) +
+                        (if ((pixels[rowOff + x - 1] and 0xFF) > 210) 1 else 0) +
+                        (if ((pixels[rowOff + x + 1] and 0xFF) > 210) 1 else 0) +
+                        (if ((pixels[rowOff + w + x - 1] and 0xFF) > 210) 1 else 0) +
+                        (if ((pixels[rowOff + w + x] and 0xFF) > 210) 1 else 0) +
+                        (if ((pixels[rowOff + w + x + 1] and 0xFF) > 210) 1 else 0)
+                if (brightNeighbors == 8) {
+                    pixels[rowOff + x] = OPAQUE_BLACK or 0xFFFFFF
+                }
+            }
+        }
     }
 
     private fun rotateBitmap(source: Bitmap, degrees: Float): Bitmap {

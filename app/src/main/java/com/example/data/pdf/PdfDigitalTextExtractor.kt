@@ -7,6 +7,7 @@ import com.example.domain.model.BlockType
 import com.example.domain.model.BoundingBox
 import com.example.domain.model.DocumentBlock
 import com.example.domain.model.TextDirection
+import com.example.domain.model.VerificationStatus
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -133,7 +134,11 @@ object PdfDigitalTextExtractor {
                     direction = direction
                 ),
                 sourceNote = "pdfbox-android:2.0.27.0",
-                isVerified = false
+                isVerified = false,
+                rawOcrText = lineText,
+                verificationStatus = VerificationStatus.VERIFIED_DIGITAL,
+                engineSource = "pdfbox-digital",
+                imageQualityScore = 1f
             )
         }
 

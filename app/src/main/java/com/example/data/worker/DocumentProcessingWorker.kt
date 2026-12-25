@@ -22,6 +22,7 @@ import com.example.MainActivity
 import com.example.core.prefs.UserPreferencesRepository
 import com.example.data.ai.AndroidNetworkMonitor
 import com.example.data.ai.BackendDocumentAiRepository
+import com.example.data.ocr.OnDeviceDocumentAiRepository
 import com.example.data.local.AppDatabase
 import com.example.data.repository.ProjectRepository
 import com.example.domain.model.ProjectDocument
@@ -137,10 +138,13 @@ class DocumentProcessingWorker(
         val database = AppDatabase.getInstance(applicationContext)
         val preferences = UserPreferencesRepository(applicationContext).prefsFlow.first()
         val networkMonitor = AndroidNetworkMonitor(applicationContext)
-        val aiRepository = BackendDocumentAiRepository(
+        val onDeviceRepo = OnDeviceDocumentAiRepository(applicationContext)
+        val backendRepo = BackendDocumentAiRepository(
             baseUrlProvider = { preferences.backendBaseUrl },
             apiTokenProvider = { preferences.backendApiToken }
         )
+        val useOnDevice = onDeviceRepo.isLiveAiConnected || !backendRepo.isLiveAiConnected
+        val aiRepository = if (useOnDevice) onDeviceRepo else backendRepo
         val repository = ProjectRepository(applicationContext, database.projectDao(), aiRepository)
         val document: ProjectDocument = repository.loadDocument(projectId)
             ?: run {
@@ -315,6 +319,7 @@ class DocumentProcessingWorker(
                 Result.failure(workDataOf(KEY_ERROR to errorMessage))
             }
         } finally {
+            onDeviceRepo.close()
             networkMonitor.dispose()
         }
     }

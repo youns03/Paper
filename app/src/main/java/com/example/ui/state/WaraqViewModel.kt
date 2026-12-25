@@ -17,7 +17,12 @@ import com.example.core.prefs.UserPrefs
 import com.example.data.ai.AndroidNetworkMonitor
 import com.example.data.ai.BackendConnectionResult
 import com.example.data.ai.BackendDocumentAiRepository
+import com.example.data.ocr.OnDeviceDocumentAiRepository
 import com.example.data.local.AppDatabase
+import com.example.data.ocr.InstalledModelState
+import com.example.data.ocr.InstalledModelStatus
+import com.example.data.ocr.ModelStorageManager
+import com.example.data.ocr.OnDeviceModelSpec
 import com.example.data.pdf.PdfInspectionResult
 import com.example.data.quality.QualityEngine
 import com.example.data.repository.ProjectRepository
@@ -91,17 +96,25 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var currentBackendApiToken: String = ""
 
+    val modelStorage = ModelStorageManager(application)
+    private val onDeviceAiRepo = OnDeviceDocumentAiRepository(application, modelStorage)
     private val backendAiRepo = BackendDocumentAiRepository(
         baseUrlProvider = { currentBackendBaseUrl },
         apiTokenProvider = { currentBackendApiToken }
     )
-    private val repo = ProjectRepository(application, db.projectDao(), backendAiRepo)
+    private val repo = ProjectRepository(application, db.projectDao(), onDeviceAiRepo)
 
     val isLiveAiConnected: Boolean
-        get() = backendAiRepo.isLiveAiConnected
+        get() = onDeviceAiRepo.isLiveAiConnected || backendAiRepo.isLiveAiConnected
 
     val aiStatusNotice: String
-        get() = backendAiRepo.statusNotice
+        get() = if (onDeviceAiRepo.isLiveAiConnected) onDeviceAiRepo.statusNotice else backendAiRepo.statusNotice
+
+    private val _modelStatuses = MutableStateFlow<List<InstalledModelStatus>>(emptyList())
+    val modelStatuses: StateFlow<List<InstalledModelStatus>> = _modelStatuses.asStateFlow()
+
+    private val _modelStorageBytes = MutableStateFlow(0L)
+    val modelStorageBytes: StateFlow<Long> = _modelStorageBytes.asStateFlow()
 
     val userPrefs: StateFlow<UserPrefs> = prefsRepo.prefsFlow.stateIn(
         viewModelScope,
@@ -119,11 +132,77 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
                 currentBackendApiToken = prefs.backendApiToken
             }
         }
+        refreshModelStatuses()
         refreshStorageUsage()
         attachActiveBackgroundWork()
     }
 
+    fun refreshModelStatuses() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _modelStatuses.value = modelStorage.getAllStatuses()
+            _modelStorageBytes.value = modelStorage.getTotalStorageBytes()
+        }
+    }
+
+    fun downloadOnDeviceModel(spec: OnDeviceModelSpec) {
+        viewModelScope.launch {
+            updateModelRow(spec.id) {
+                it.copy(state = InstalledModelState.DOWNLOADING, progress = 0f, errorMessage = null)
+            }
+            val result = modelStorage.downloadModel(spec) { progress ->
+                updateModelRow(spec.id) {
+                    it.copy(state = InstalledModelState.DOWNLOADING, progress = progress)
+                }
+            }
+            result.onSuccess { status ->
+                updateModelRow(spec.id) { status }
+                _modelStorageBytes.value = withContext(Dispatchers.IO) { modelStorage.getTotalStorageBytes() }
+                _bannerMessage.value = "تم تثبيت النموذج المحلي: ${spec.titleAr}"
+            }.onFailure { err ->
+                updateModelRow(spec.id) {
+                    it.copy(
+                        state = InstalledModelState.NOT_INSTALLED,
+                        progress = 0f,
+                        errorMessage = err.localizedMessage ?: "فشل التنزيل."
+                    )
+                }
+                _bannerMessage.value = err.localizedMessage ?: "تعذّر تنزيل النموذج."
+            }
+        }
+    }
+
+    fun importOnDeviceModel(spec: OnDeviceModelSpec, uri: Uri) {
+        viewModelScope.launch {
+            val result = modelStorage.importModelFromUri(spec, uri)
+            result.onSuccess { status ->
+                updateModelRow(spec.id) { status }
+                _modelStorageBytes.value = withContext(Dispatchers.IO) { modelStorage.getTotalStorageBytes() }
+                _bannerMessage.value = "تم استيراد النموذج بنجاح: ${spec.titleAr}"
+            }.onFailure { err ->
+                updateModelRow(spec.id) {
+                    it.copy(errorMessage = err.localizedMessage ?: "فشل الاستيراد.")
+                }
+                _bannerMessage.value = err.localizedMessage ?: "تعذّر استيراد ملف النموذج."
+            }
+        }
+    }
+
+    fun deleteOnDeviceModel(spec: OnDeviceModelSpec) {
+        viewModelScope.launch {
+            modelStorage.deleteModel(spec)
+            refreshModelStatuses()
+            _bannerMessage.value = "تم حذف النموذج: ${spec.titleAr}"
+        }
+    }
+
+    private fun updateModelRow(id: String, transform: (InstalledModelStatus) -> InstalledModelStatus) {
+        _modelStatuses.value = _modelStatuses.value.map { row ->
+            if (row.spec.id == id) transform(row) else row
+        }
+    }
+
     override fun onCleared() {
+        onDeviceAiRepo.close()
         networkMonitor.dispose()
         super.onCleared()
     }
@@ -449,7 +528,13 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     .setConstraints(
                         Constraints.Builder()
-                            .setRequiredNetworkType(NetworkType.CONNECTED)
+                            .setRequiredNetworkType(
+                                if (onDeviceAiRepo.isLiveAiConnected || !backendAiRepo.isLiveAiConnected) {
+                                    NetworkType.NOT_REQUIRED
+                                } else {
+                                    NetworkType.CONNECTED
+                                }
+                            )
                             .build()
                     )
                     .addTag(DocumentProcessingWorker.TAG)

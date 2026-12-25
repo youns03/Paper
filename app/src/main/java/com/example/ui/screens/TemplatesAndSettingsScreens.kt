@@ -47,15 +47,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import android.net.Uri
 import com.example.core.i18n.AppStrings
 import com.example.core.prefs.UserPrefs
 import com.example.data.ai.BackendConnectionResult
+import com.example.data.ocr.InstalledModelStatus
+import com.example.data.ocr.OnDeviceModelSpec
 import com.example.domain.model.AppLanguage
 import com.example.domain.model.ReconstructionMode
 import com.example.domain.model.TemplateCatalog
 import com.example.domain.model.TemplateId
 import com.example.domain.model.ThemePreference
 import com.example.ui.components.AiPlaceholderNoticeBanner
+import com.example.ui.components.OnDeviceModelsCard
 import kotlinx.coroutines.launch
 
 @Composable
@@ -168,15 +172,19 @@ fun SettingsScreen(
         BackendConnectionResult(false, "تعذّر اختبار اتصال خادم Paper.")
     },
     onClearExportCache: () -> Unit = {},
+    modelStatuses: List<InstalledModelStatus> = emptyList(),
+    modelStorageBytes: Long = 0L,
+    onDownloadModel: (OnDeviceModelSpec) -> Unit = {},
+    onImportModel: (OnDeviceModelSpec, Uri) -> Unit = { _, _ -> },
+    onDeleteModel: (OnDeviceModelSpec) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val auditRows = listOf(
-        TechAuditRow("Android PdfRenderer / PdfDocument", "PDF import, render & export", "Apache-2.0 (Android SDK)", "مجاني"),
-        TechAuditRow("ImageEnhancer (Kotlin)", "Shadow leveling, contrast, sharpen", "Open internal module", "مجاني"),
+        TechAuditRow("Tesseract4Android 4.9.0", "محرك OCR محلي (ara/fra/eng — tessdata_best/fast)", "Apache-2.0", "محلي 100%"),
+        TechAuditRow("ONNX Runtime Android 1.32.0", "تشغيل نماذج PP-OCRv5 / PP-DocLayout-S / SLANet_plus", "MIT", "محلي 100%"),
+        TechAuditRow("PdfBox-Android 2.0.27.0 + PdfRenderer", "استخراج النص الرقمي المباشر وتصيير الصفحات", "Apache-2.0", "محلي 100%"),
+        TechAuditRow("ImageEnhancer + PageLayoutAnalyzer", "تصحيح الميلان والظلال وتحليل التخطيط والجداول", "وحدة داخلية مفتوحة", "محلي 100%"),
         TechAuditRow("OOXML DOCX Builder", "Editable Word RTL export", "ECMA-376 / ZipOutputStream", "مجاني"),
-        TechAuditRow("Paper FastAPI Backend (Self-Hosted)", "pdfplumber + pypdfium2 + SQLite checkpoints + Reconstruction", "MIT / BSD / Apache-2.0 (no PyMuPDF)", "استضافة ذاتية"),
-        TechAuditRow("PaddleOCR / PP-StructureV3 (المحرك الأساسي)", "Arabic layout, reading order & merged-cell tables", "Apache-2.0 (code) — راجع تراخيص الأوزان", "استضافة ذاتية"),
-        TechAuditRow("Tesseract OCR (احتياطي CPU)", "Fallback OCR for printed pages", "Apache-2.0", "استضافة ذاتية"),
         TechAuditRow("Jetpack Compose & Material 3", "Adaptive UI & RTL layout", "Apache-2.0", "مجاني"),
         TechAuditRow("Room & DataStore", "Local projects, versions & prefs", "Apache-2.0", "مجاني")
     )
@@ -193,6 +201,18 @@ fun SettingsScreen(
 
             if (!isLiveAiConnected) {
                 item { AiPlaceholderNoticeBanner(strings) }
+            }
+
+            if (modelStatuses.isNotEmpty()) {
+                item {
+                    OnDeviceModelsCard(
+                        statuses = modelStatuses,
+                        storageBytes = modelStorageBytes,
+                        onDownload = onDownloadModel,
+                        onImportLocal = onImportModel,
+                        onDelete = onDeleteModel
+                    )
+                }
             }
 
             item {

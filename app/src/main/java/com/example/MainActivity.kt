@@ -132,6 +132,8 @@ private fun WaraqStudioApp(
     val isExporting by vm.isExporting.collectAsStateWithLifecycle()
     val bannerMessage by vm.bannerMessage.collectAsStateWithLifecycle()
     val storageUsageBytes by vm.storageUsageBytes.collectAsStateWithLifecycle()
+    val modelStatuses by vm.modelStatuses.collectAsStateWithLifecycle()
+    val modelStorageBytes by vm.modelStorageBytes.collectAsStateWithLifecycle()
     val isOnline by vm.isOnline.collectAsStateWithLifecycle()
 
     val strings = remember(prefs.language) { stringsFor(prefs.language) }
@@ -421,7 +423,12 @@ private fun WaraqStudioApp(
                                             onBackendBaseUrlChange = { url -> vm.setBackendBaseUrl(url) },
                                             onBackendApiTokenChange = { token -> vm.setBackendApiToken(token) },
                                             onTestBackendConnection = { url, token -> vm.testBackendConnection(url, token) },
-                                            onClearExportCache = vm::clearExportCache
+                                            onClearExportCache = vm::clearExportCache,
+                                            modelStatuses = modelStatuses,
+                                            modelStorageBytes = modelStorageBytes,
+                                            onDownloadModel = vm::downloadOnDeviceModel,
+                                            onImportModel = vm::importOnDeviceModel,
+                                            onDeleteModel = vm::deleteOnDeviceModel
                                         )
 
                                         else -> Unit

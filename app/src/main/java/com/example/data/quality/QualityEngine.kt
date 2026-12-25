@@ -6,6 +6,7 @@ import com.example.domain.model.IssueSeverity
 import com.example.domain.model.ProjectDocument
 import com.example.domain.model.QualityIssue
 import com.example.domain.model.SensitiveCheckResult
+import com.example.domain.model.VerificationStatus
 
 /**
  * Evaluates OCR confidence, empty/duplicate blocks, and protects sensitive values
@@ -23,7 +24,39 @@ object QualityEngine {
 
         document.pages.forEach { page ->
             page.blocks.forEach { block ->
-                if (!block.isVerified && block.confidence < 0.85f) {
+                if (!block.isVerified && block.verificationStatus == VerificationStatus.UNREADABLE) {
+                    issues.add(
+                        QualityIssue(
+                            pageIndex = page.pageIndex,
+                            blockId = block.id,
+                            severity = IssueSeverity.HIGH,
+                            kind = IssueKind.UNREADABLE_REGION,
+                            message = "منطقة غير واضحة أو غير قابلة للقراءة — يُرجى المراجعة أو إعادة التصوير",
+                            detail = block.uncertaintyReasons.joinToString(" • ").ifBlank { block.text.take(80) }
+                        )
+                    )
+                } else if (!block.isVerified && block.verificationStatus == VerificationStatus.NEEDS_REVIEW) {
+                    val hasNumeric = block.uncertaintyReasons.any { it.contains("الأرقام") || it.contains("التواريخ") }
+                    val hasDisagree = block.uncertaintyReasons.any { it.contains("المحركين") }
+                    val hasImageIssue = block.uncertaintyReasons.any { it.contains("ضبابية") || it.contains("تباين") }
+                    val kind = when {
+                        hasNumeric -> IssueKind.NUMERIC_MISMATCH
+                        hasDisagree -> IssueKind.ENGINE_DISAGREEMENT
+                        hasImageIssue -> IssueKind.POOR_IMAGE_QUALITY
+                        else -> IssueKind.LOW_CONFIDENCE
+                    }
+                    issues.add(
+                        QualityIssue(
+                            pageIndex = page.pageIndex,
+                            blockId = block.id,
+                            severity = if (hasNumeric || block.confidence < 0.70f) IssueSeverity.HIGH else IssueSeverity.MEDIUM,
+                            kind = kind,
+                            message = block.uncertaintyReasons.firstOrNull()
+                                ?: "ثقة التعرّف منخفضة (${(block.confidence * 100).toInt()}%) — يُرجى المراجعة",
+                            detail = block.alternativeText?.let { "قراءة بديلة: ${it.take(80)}" } ?: block.text.take(80)
+                        )
+                    )
+                } else if (!block.isVerified && block.confidence < 0.85f) {
                     issues.add(
                         QualityIssue(
                             pageIndex = page.pageIndex,
@@ -36,7 +69,9 @@ object QualityEngine {
                     )
                 }
 
-                if (block.type != BlockType.TABLE && block.type != BlockType.IMAGE && block.text.isBlank()) {
+                if (block.type != BlockType.TABLE && block.type != BlockType.IMAGE && block.text.isBlank() &&
+                    block.verificationStatus != VerificationStatus.UNREADABLE
+                ) {
                     issues.add(
                         QualityIssue(
                             pageIndex = page.pageIndex,

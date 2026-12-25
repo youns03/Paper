@@ -132,6 +132,14 @@ data class TableData(
     val isRtl: Boolean = true
 )
 
+enum class VerificationStatus {
+    UNVERIFIED,
+    VERIFIED_DIGITAL,
+    HIGH_CONFIDENCE,
+    NEEDS_REVIEW,
+    UNREADABLE
+}
+
 @JsonClass(generateAdapter = true)
 data class DocumentBlock(
     val id: String = UUID.randomUUID().toString(),
@@ -147,7 +155,14 @@ data class DocumentBlock(
     val imagePath: String? = null,
     val caption: String? = null,
     val sourceNote: String = "local_engine",
-    val isVerified: Boolean = false
+    val isVerified: Boolean = false,
+    val rawOcrText: String = "",
+    val verificationStatus: VerificationStatus = VerificationStatus.UNVERIFIED,
+    val engineSource: String = "",
+    val uncertaintyReasons: List<String> = emptyList(),
+    val alternativeText: String? = null,
+    val suggestedCorrection: String? = null,
+    val imageQualityScore: Float = 1f
 )
 
 @JsonClass(generateAdapter = true)
@@ -267,7 +282,11 @@ enum class IssueKind {
     ALTERED_AMOUNT,
     EMPTY_BLOCK,
     DUPLICATE_PARAGRAPH,
-    PROTECTED_TERM_CHANGED
+    PROTECTED_TERM_CHANGED,
+    ENGINE_DISAGREEMENT,
+    NUMERIC_MISMATCH,
+    POOR_IMAGE_QUALITY,
+    UNREADABLE_REGION
 }
 
 data class SensitiveCheckResult(

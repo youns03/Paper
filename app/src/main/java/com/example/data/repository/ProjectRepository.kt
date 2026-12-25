@@ -6,12 +6,14 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import com.example.data.ai.BackendDocumentAiRepository
 import com.example.data.ai.DocumentAiRepository
+import com.example.data.ocr.OnDeviceDocumentAiRepository
 import com.example.data.export.DocumentExporter
 import com.example.data.local.ProjectDao
 import com.example.data.local.ProjectEntity
 import com.example.data.local.DocumentPageEntity
 import com.example.data.local.VersionEntity
 import com.example.data.pdf.ImageEnhancer
+import com.example.data.pdf.ImageQualityMetrics
 import com.example.data.pdf.PdfInspectionResult
 import com.example.data.pdf.PdfProcessor
 import com.example.data.pdf.PdfDigitalTextExtractor
@@ -468,6 +470,7 @@ class ProjectRepository(
         if (startIndex <= 2) {
             val t0 = System.currentTimeMillis()
             updateStage(StageId.ENHANCE_IMAGES, StageStatus.RUNNING, 0.1f, "تحسين التباين وإزالة الظلال وتوضيح الحروف...")
+            val qualityByPage = mutableMapOf<Int, ImageQualityMetrics>()
             val enhancedPages = doc.pages.mapIndexed { idx, page ->
                 val srcPath = page.originalImagePath
                 val existingEnhanced = page.enhancedImagePath
@@ -485,10 +488,15 @@ class ProjectRepository(
                 ) {
                     val bmp = BitmapFactory.decodeFile(srcPath)
                     if (bmp != null) {
-                        val enhanced = ImageEnhancer.enhance(bmp, doc.enhancementOptions)
+                        val (enhanced, metrics) = ImageEnhancer.enhanceWithMetrics(
+                            source = bmp,
+                            options = doc.enhancementOptions,
+                            autoDeskew = true
+                        )
+                        qualityByPage[page.pageIndex] = metrics
                         val outFile = File(dir, "enhanced_page_${page.pageIndex}.jpg")
                         FileOutputStream(outFile).use { stream ->
-                            enhanced.compress(Bitmap.CompressFormat.JPEG, 88, stream)
+                            enhanced.compress(Bitmap.CompressFormat.JPEG, 90, stream)
                         }
                         enhanced.recycle()
                         bmp.recycle()
@@ -496,12 +504,12 @@ class ProjectRepository(
                             StageId.ENHANCE_IMAGES,
                             StageStatus.RUNNING,
                             (idx + 1f) / doc.pages.size.coerceAtLeast(1),
-                            "تم تحسين الصفحة ${idx + 1}"
+                            "تم تحسين الصفحة ${idx + 1} (جودة: ${(metrics.qualityScore * 100).toInt()}%)"
                         )
                         page.copy(
                             enhancedImagePath = outFile.absolutePath,
                             rotationAppliedDeg = doc.enhancementOptions.rotationDeg,
-                            skewAngleDeg = doc.enhancementOptions.deskewDeg
+                            skewAngleDeg = metrics.estimatedSkewDeg
                         )
                     } else page
                 } else page
@@ -513,17 +521,18 @@ class ProjectRepository(
                     imageEnhanceMs = enhanceMs
                 )
             )
-            updateStage(StageId.ENHANCE_IMAGES, StageStatus.COMPLETED, 1f, "تم حفظ النسخ المحسّنة مع الإبقاء على الأصل", enhanceMs)
+            updateStage(StageId.ENHANCE_IMAGES, StageStatus.COMPLETED, 1f, "تم حفظ النسخ المحسّنة وتصحيح الميلان مع الإبقاء على الأصل", enhanceMs)
             saveDocument(doc, status = "PROCESSING")
         }
 
-        // Stage 4: OCR remaining image pages through the self-hosted Paper backend; digital text pages are already complete.
+        // Stage 4: OCR remaining image pages (100% on-device preferred, backend optional fallback).
         if (startIndex <= 3) {
             val t0 = System.currentTimeMillis()
             val pendingPageCount = doc.pages.count { !it.ocrCompleted }
             val completedBefore = doc.pages.count { it.ocrCompleted }
             val totalPageCount = doc.pages.size.coerceAtLeast(1)
             val realFraction = (completedBefore.toFloat() / totalPageCount).coerceIn(0f, 0.99f)
+            val onDeviceRepo = aiRepository as? OnDeviceDocumentAiRepository
             val backendRepo = aiRepository as? BackendDocumentAiRepository
 
             when {
@@ -532,10 +541,126 @@ class ProjectRepository(
                         StageId.OCR_LAYOUT,
                         StageStatus.COMPLETED,
                         1f,
-                        "اكتمل استخراج النص المحلي من جميع صفحات PDF دون الحاجة إلى OCR خارجي.",
+                        "اكتمل استخراج النص الرقمي المحلي من جميع صفحات PDF دون الحاجة إلى OCR.",
                         System.currentTimeMillis() - t0
                     )
                     saveDocument(doc, status = "PROCESSING")
+                }
+
+                onDeviceRepo != null && onDeviceRepo.hasReadyEngineFor(doc.metadata.detectedLanguages) -> {
+                    updateStage(
+                        StageId.OCR_LAYOUT,
+                        StageStatus.RUNNING,
+                        realFraction.coerceAtLeast(0.02f),
+                        "جارٍ تحليل التخطيط والتعرّف محليًا داخل الهاتف دون إنترنت..."
+                    )
+                    var processedInRun = 0
+                    val updatedPages = doc.pages.toMutableList()
+                    var fatalLocalError: String? = null
+
+                    for (i in updatedPages.indices) {
+                        val page = updatedPages[i]
+                        if (page.ocrCompleted) continue
+                        val imgPath = page.enhancedImagePath?.takeIf { File(it).isFile }
+                            ?: page.originalImagePath?.takeIf { File(it).isFile }
+                        if (imgPath == null) {
+                            fatalLocalError = "صورة الصفحة ${page.pageIndex + 1} غير موجودة."
+                            updatedPages[i] = page.copy(ocrError = fatalLocalError)
+                            continue
+                        }
+                        try {
+                            val pageBlocks = onDeviceRepo.analyzePageImage(
+                                imagePath = imgPath,
+                                selectedLanguages = doc.metadata.detectedLanguages
+                            ) { curRegion, totalRegions ->
+                                val base = (completedBefore + processedInRun).toFloat() / totalPageCount
+                                val inner = (curRegion.toFloat() / totalRegions.coerceAtLeast(1)) / totalPageCount
+                                updateStage(
+                                    StageId.OCR_LAYOUT,
+                                    StageStatus.RUNNING,
+                                    (base + inner).coerceIn(0.02f, 0.99f),
+                                    "معالجة محلية — صفحة ${page.pageIndex + 1} (منطقة $curRegion/$totalRegions)"
+                                )
+                            }
+                            val avgConf = if (pageBlocks.isEmpty()) 0f
+                                else pageBlocks.map { it.confidence }.average().toFloat()
+                            val completedPage = page.copy(
+                                blocks = pageBlocks,
+                                averageConfidence = avgConf,
+                                ocrCompleted = true,
+                                ocrError = null
+                            )
+                            updatedPages[i] = completedPage
+                            processedInRun++
+                            doc = doc.copy(pages = updatedPages.toList(), isPlaceholderAiUsed = false)
+                            savePageCheckpoint(doc, completedPage, status = "PROCESSING")
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            throw cancelled
+                        } catch (err: Exception) {
+                            val msg = err.message?.ifBlank { null } ?: err.javaClass.simpleName
+                            updatedPages[i] = page.copy(ocrError = msg)
+                            fatalLocalError = msg
+                        }
+                    }
+
+                    val elapsedMs = System.currentTimeMillis() - t0
+                    doc = doc.copy(pages = updatedPages.toList())
+                    val incompleteAfter = updatedPages.count { !it.ocrCompleted }
+                    if (incompleteAfter > 0) {
+                        updateStage(
+                            StageId.OCR_LAYOUT,
+                            StageStatus.FAILED,
+                            ((updatedPages.size - incompleteAfter).toFloat() / totalPageCount).coerceIn(0f, 0.99f),
+                            "توقفت المعالجة المحلية ($incompleteAfter صفحة متبقية).",
+                            elapsedMs,
+                            fatalLocalError ?: "يمكن الاستئناف من آخر صفحة محفوظة."
+                        )
+                        saveDocument(doc, status = "ERROR")
+                    } else {
+                        val totalBlocks = updatedPages.sumOf { it.blocks.size }
+                        val flagged = updatedPages.sumOf { p ->
+                            p.blocks.count {
+                                it.verificationStatus == com.example.domain.model.VerificationStatus.NEEDS_REVIEW ||
+                                    it.verificationStatus == com.example.domain.model.VerificationStatus.UNREADABLE
+                            }
+                        }
+                        val baseMetrics = doc.metrics ?: PipelineMetrics()
+                        doc = doc.copy(
+                            metrics = baseMetrics.copy(
+                                backendOcrPagesCount = pendingPageCount,
+                                engineName = if (onDeviceRepo.modelStorage.hasOnnxArabicRecognition()) {
+                                    "on-device:onnx+tesseract"
+                                } else {
+                                    "on-device:tesseract"
+                                }
+                            )
+                        )
+                        updateStage(
+                            StageId.OCR_LAYOUT,
+                            StageStatus.COMPLETED,
+                            1f,
+                            if (flagged > 0) {
+                                "اكتملت المعالجة المحلية ($totalBlocks عنصر؛ $flagged منطقة تحتاج مراجعة)."
+                            } else {
+                                "اكتملت المعالجة المحلية ($totalBlocks عنصر عبر ${updatedPages.size} صفحة دون إنترنت)."
+                            },
+                            elapsedMs
+                        )
+                        saveDocument(doc, status = "PROCESSING")
+                    }
+                }
+
+                onDeviceRepo != null -> {
+                    val missingMsg = onDeviceRepo.missingModelsExplanation(doc.metadata.detectedLanguages)
+                    updateStage(
+                        StageId.OCR_LAYOUT,
+                        StageStatus.FAILED,
+                        realFraction,
+                        "يلزم تثبيت نماذج OCR المحلية لمعالجة $pendingPageCount صفحة مصوّرة.",
+                        System.currentTimeMillis() - t0,
+                        "$missingMsg الصفحات الرقمية المستخرجة محفوظة."
+                    )
+                    saveDocument(doc, status = "ERROR")
                 }
 
                 backendRepo != null -> {
