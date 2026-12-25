@@ -33,40 +33,16 @@ class OnnxPaddleOcrEngine(
     private var latinDict: List<String> = emptyList()
 
     override fun checkReadiness(requestedLanguages: List<String>): OcrEngineReadiness {
-        val normalized = requestedLanguages.map { it.lowercase() }
-        val wantsArabic = normalized.isEmpty() || normalized.any { it.startsWith("ar") }
-        val wantsLatin = normalized.any { it.startsWith("fr") || it.startsWith("en") }
-
-        // This implementation loads one recognition model per document run; it does not
-        // dispatch individual regions between Arabic and Latin models yet. Do not report it
-        // ready for mixed-script documents, because that would send French/English crops
-        // through the Arabic recognizer (or vice versa).
-        if (wantsArabic && wantsLatin) return OcrEngineReadiness.MISSING_MODEL
-
-        val arReady = modelStorage.isInstalled(ModelCatalog.onnxRecArabic) &&
-            modelStorage.isInstalled(ModelCatalog.onnxDictArabic)
-        val latinReady = modelStorage.isInstalled(ModelCatalog.onnxRecLatin) &&
-            modelStorage.isInstalled(ModelCatalog.onnxDictLatin)
-
-        val ready = when {
-            wantsArabic -> arReady
-            wantsLatin -> latinReady
-            else -> false
-        }
-        return if (ready) OcrEngineReadiness.READY else OcrEngineReadiness.MISSING_MODEL
+        // Recognition ONNX is implemented, but PP-OCRv5 text detection is not yet wired
+        // into this engine. Never select this engine as a complete OCR pipeline merely
+        // because recognition weights/dictionaries (or even a detector file) are present.
+        // Until detection + crop mapping + end-to-end tests are implemented, Tesseract
+        // remains the only supported complete on-device OCR path.
+        return OcrEngineReadiness.MISSING_MODEL
     }
 
-    override fun missingModelsMessage(requestedLanguages: List<String>): String? {
-        if (checkReadiness(requestedLanguages) == OcrEngineReadiness.READY) return null
-        val normalized = requestedLanguages.map { it.lowercase() }
-        val mixed = normalized.any { it.startsWith("ar") } &&
-            normalized.any { it.startsWith("fr") || it.startsWith("en") }
-        return if (mixed) {
-            "محرك ONNX الحالي لا يبدّل بين نماذج العربية واللاتينية داخل المستند الواحد بعد؛ استخدم نموذج Tesseract متعدد اللغات لهذه المهمة."
-        } else {
-            "نماذج PP-OCRv5 بصيغة ONNX غير مستوردة بعد أو غير مكتملة للغة المطلوبة."
-        }
-    }
+    override fun missingModelsMessage(requestedLanguages: List<String>): String =
+        "محرك PP-OCRv5 ONNX غير متاح للاستخدام الإنتاجي بعد: مرحلة كشف النصوص وربط مربعات الكشف بقصاصات التعرّف لم تكتمل. استخدم Tesseract المحلي حتى يكتمل اختبار المسار من الصورة إلى النص."
 
     /**
      * Recognizes a single line/region crop via PP-OCRv5 recognition ONNX + CTC greedy decoding.
@@ -77,6 +53,7 @@ class OnnxPaddleOcrEngine(
         requestedLanguages: List<String>,
         singleLine: Boolean
     ): OcrRegionResult? = lock.withLock {
+        if (checkReadiness(requestedLanguages) != OcrEngineReadiness.READY) return null
         val startMs = SystemClock.elapsedRealtime()
         val prefersArabic = requestedLanguages.isEmpty() ||
             requestedLanguages.any { it.lowercase().startsWith("ar") }
