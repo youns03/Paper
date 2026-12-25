@@ -42,7 +42,9 @@ class OnDeviceDocumentAiRepository(
 ) : DocumentAiRepository {
 
     private val tesseractEngine = TesseractOcrEngine(modelStorage)
-    private val onnxEngine = OnnxPaddleOcrEngine(modelStorage)
+
+    // PP-OCRv5 ONNX is intentionally not instantiated or selected in production until
+    // detection, crop mapping, recognition and Arabic reading-order integration are complete.
 
     override val isLiveAiConnected: Boolean
         get() = modelStorage.hasAnyTesseractModel()
@@ -55,13 +57,11 @@ class OnDeviceDocumentAiRepository(
         }
 
     fun hasReadyEngineFor(languages: List<String>): Boolean =
-        onnxEngine.checkReadiness(languages) == OcrEngineReadiness.READY ||
-            tesseractEngine.checkReadiness(languages) == OcrEngineReadiness.READY
+        tesseractEngine.checkReadiness(languages) == OcrEngineReadiness.READY
 
     fun missingModelsExplanation(languages: List<String>): String =
         tesseractEngine.missingModelsMessage(languages)
-            ?: onnxEngine.missingModelsMessage(languages)
-            ?: "لا توجد نماذج OCR محلية متاحة."
+            ?: "لا توجد نماذج Tesseract المحلية المطلوبة متاحة."
 
     /**
      * Full multi-stage analysis of a single rendered page image on device.
@@ -482,14 +482,8 @@ class OnDeviceDocumentAiRepository(
     }
 
     private fun selectEngines(languages: List<String>): Pair<OnDeviceOcrEngine?, OnDeviceOcrEngine?> {
-        val onnxReady = onnxEngine.checkReadiness(languages) == OcrEngineReadiness.READY
         val tessReady = tesseractEngine.checkReadiness(languages) == OcrEngineReadiness.READY
-        return when {
-            onnxReady && tessReady -> onnxEngine to tesseractEngine
-            onnxReady -> onnxEngine to null
-            tessReady -> tesseractEngine to null
-            else -> null to null
-        }
+        return if (tessReady) tesseractEngine to null else null to null
     }
 
     private fun cropNormalized(bitmap: Bitmap, box: BoundingBox, insetPx: Int = 0): Bitmap? {
@@ -518,7 +512,7 @@ class OnDeviceDocumentAiRepository(
         suggestedText = "",
         mode = request.mode,
         isPlaceholder = true,
-        notice = "إعادة الصياغة الذكية غير متاحة في الوضع المحلي دون اتصال؛ تتوفر فقط أدوات التدقيق الآمن للغة العربية دون المساس بالأرقام أو الأسماء.",
+        notice = "إعادة الصياغة الذكية المحلية غير منفذة بعد؛ لم يتم تغيير النص الأصلي.",
         safetyCheck = QualityEngine.checkSensitivePreservation(
             request.originalText,
             request.originalText,
@@ -528,6 +522,5 @@ class OnDeviceDocumentAiRepository(
 
     fun close() {
         tesseractEngine.close()
-        onnxEngine.close()
     }
 }
