@@ -70,6 +70,7 @@ class OnDeviceDocumentAiRepository(
         imagePath: String,
         selectedLanguages: List<String>,
         imageQualityHint: ImageQualityMetrics? = null,
+        sourceImagePath: String? = null,
         onRegionProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): List<DocumentBlock> {
         val file = File(imagePath)
@@ -163,7 +164,7 @@ class OnDeviceDocumentAiRepository(
                         readingOrder = 0,
                         boundingBox = BoundingBox(0f, 0f, 1f, 1f),
                         style = BlockStyle(direction = if (primaryIsRtl) TextDirection.RTL else TextDirection.LTR),
-                        imagePath = imagePath,
+                        imagePath = sourceImagePath?.takeIf { File(it).isFile } ?: imagePath,
                         sourceNote = "on-device:page-fallback",
                         engineSource = "source-image-preservation",
                         verificationStatus = VerificationStatus.NEEDS_REVIEW,
