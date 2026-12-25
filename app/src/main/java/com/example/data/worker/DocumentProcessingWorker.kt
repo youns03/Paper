@@ -19,7 +19,6 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.example.MainActivity
-import com.example.data.ai.AndroidNetworkMonitor
 import com.example.data.ocr.OnDeviceDocumentAiRepository
 import com.example.data.local.AppDatabase
 import com.example.data.repository.ProjectRepository
@@ -133,14 +132,12 @@ class DocumentProcessingWorker(
             ?: return Result.failure(workDataOf(KEY_ERROR to "معرّف المشروع غير موجود."))
 
         val database = AppDatabase.getInstance(applicationContext)
-        val networkMonitor = AndroidNetworkMonitor(applicationContext)
         val onDeviceRepo = OnDeviceDocumentAiRepository(applicationContext)
         // The Android worker is intentionally local-only. A missing model must produce a
         // durable, user-visible failure rather than silently switching to a network backend.
         val repository = ProjectRepository(applicationContext, database.projectDao(), onDeviceRepo)
         val document: ProjectDocument = repository.loadDocument(projectId)
             ?: run {
-                networkMonitor.dispose()
                 return Result.failure(workDataOf(KEY_ERROR to "تعذّر العثور على نسخة المشروع المحفوظة."))
             }
 
@@ -153,7 +150,6 @@ class DocumentProcessingWorker(
         } else {
             nextIncompleteStage(document)
         } ?: run {
-            networkMonitor.dispose()
             return Result.success()
         }
 
@@ -312,7 +308,6 @@ class DocumentProcessingWorker(
             }
         } finally {
             onDeviceRepo.close()
-            networkMonitor.dispose()
         }
     }
 
