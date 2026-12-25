@@ -30,7 +30,9 @@ class PdfDigitalTextExtractorTest {
     @Test
     fun acceptsShortButMeaningfulDigitalTextLayers() {
         assertFalse(PdfDigitalTextExtractor.hasUsableText(listOf(block("1"))))
+        assertFalse(PdfDigitalTextExtractor.hasUsableText(listOf(block("---"))))
         assertTrue(PdfDigitalTextExtractor.hasUsableText(listOf(block("12"))))
+        assertTrue(PdfDigitalTextExtractor.hasUsableText(listOf(block("١٢"))))
         assertTrue(PdfDigitalTextExtractor.hasUsableText(listOf(block("نعم"))))
         assertTrue(PdfDigitalTextExtractor.hasUsableText(listOf(block("A1"))))
     }
