@@ -16,7 +16,26 @@ internal data class GeminiApiFailure(
 internal object GeminiApiErrorClassifier {
 
     private val RETRY_DELAY_JSON_REGEX = Regex("\"retryDelay\"\\s*:\\s*\"([0-9]+(?:\\.[0-9]+)?)s\"", RegexOption.IGNORE_CASE)
+    private val GOOGLE_KEY_REGEX = Regex("AIza[0-9A-Za-z_\\-]{20,}")
+    private val KEY_QUERY_REGEX = Regex("([?&]key=)[^&\\s\"']+", RegexOption.IGNORE_CASE)
+    private val KEY_HEADER_REGEX = Regex("(x-goog-api-key\\s*[:=]\\s*)[^\\s,;\"']+", RegexOption.IGNORE_CASE)
     private const val MAX_RETRY_DELAY_MS = 65_000L
+
+    /**
+     * Removes API keys or key-bearing query/header fragments from any message before
+     * storing it in Room, showing it in UI, or passing it to logs.
+     */
+    fun redactSecrets(raw: String, activeKey: String? = null): String {
+        var sanitized = raw
+        val key = activeKey?.trim().orEmpty()
+        if (key.length >= 8) {
+            sanitized = sanitized.replace(key, "[REDACTED]")
+        }
+        sanitized = GOOGLE_KEY_REGEX.replace(sanitized, "[REDACTED_KEY]")
+        sanitized = KEY_QUERY_REGEX.replace(sanitized, "$1[REDACTED]")
+        sanitized = KEY_HEADER_REGEX.replace(sanitized, "$1[REDACTED]")
+        return sanitized
+    }
 
     /**
      * Parses Retry-After HTTP header or Google JSON error.details[].retryDelay (e.g. "42s")

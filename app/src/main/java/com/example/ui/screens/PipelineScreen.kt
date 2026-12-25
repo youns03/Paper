@@ -5,6 +5,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,8 +22,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.CloudDone
+import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Compare
 import androidx.compose.material.icons.outlined.EditNote
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.SyncProblem
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
@@ -46,37 +52,71 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.i18n.AppStrings
+import com.example.data.ai.GeminiConnectionState
+import com.example.data.ai.GeminiNetworkPolicy
 import com.example.domain.model.ProjectDocument
 import com.example.domain.model.StageId
 import com.example.domain.model.StageStatus
 import com.example.ui.components.BeforeAfterImageSlider
 import com.example.ui.theme.StudioSuccess
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun PipelineScreen(
     strings: AppStrings,
     document: ProjectDocument,
     isProcessing: Boolean,
+    isOnline: Boolean = true,
+    isLiveAiConnected: Boolean = true,
     onRetryStage: (StageId) -> Unit,
     onCancel: () -> Unit = {},
     onResume: () -> Unit = {},
+    onOpenSettings: () -> Unit = {},
     onOpenEditor: () -> Unit,
     onOpenCompare: () -> Unit,
     onBack: () -> Unit
 ) {
     BackHandler { onBack() }
-    val allDone = !isProcessing && document.stages.all {
+
+    val failedStage = document.stages.firstOrNull { it.status == StageStatus.FAILED }
+    val activeStage = document.stages.firstOrNull { it.status == StageStatus.RUNNING }
+    val allDone = !isProcessing && failedStage == null && document.stages.all {
         it.status == StageStatus.COMPLETED || it.status == StageStatus.SKIPPED
     }
-    val hasFailed = document.stages.any { it.status == StageStatus.FAILED }
-    val canResume = !isProcessing && !allDone && !hasFailed
+    val waitingForRetry = isProcessing && !activeStage?.errorDetail.isNullOrBlank()
+    val hasFailed = failedStage != null
+    val canResume = (!isProcessing && !allDone) || (hasFailed && !waitingForRetry)
+
     val totalPages = document.pages.size.coerceAtLeast(document.metadata.pageCount)
     val completedPages = document.pages.count { it.ocrCompleted }
+    val retryNeededPages = document.pages.count { !it.ocrCompleted && !it.ocrError.isNullOrBlank() }
     val remainingPages = (totalPages - completedPages).coerceAtLeast(0)
     val firstPage = document.pages.firstOrNull()
     val overallProgress = if (document.stages.isEmpty()) 0f
-    else document.stages.map { it.progress }.average().toFloat()
+    else document.stages.map { it.progress }.average().toFloat().coerceIn(0f, 1f)
+
+    val latestErrorText = failedStage?.errorDetail ?: activeStage?.errorDetail
+    val classifiedError = latestErrorText?.takeIf { it.isNotBlank() }?.let {
+        GeminiNetworkPolicy.classifyThrowable(IllegalStateException(it))
+    }
+    val needsSettingsAction = classifiedError?.state in setOf(
+        GeminiConnectionState.AUTH_OR_CONFIG_ERROR,
+        GeminiConnectionState.BILLING_REQUIRED
+    ) || !isLiveAiConnected
+
+    val (connLabel, connIcon, connTint) = when {
+        !isOnline -> Triple("غير متصل بالإنترنت", Icons.Outlined.CloudOff, MaterialTheme.colorScheme.error)
+        !isLiveAiConnected -> Triple("مفتاح Gemini غير مضاف", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.error)
+        classifiedError?.state == GeminiConnectionState.DNS_FAILED ->
+            Triple("تعذّر تحليل DNS لخادم Google", Icons.Outlined.CloudOff, MaterialTheme.colorScheme.error)
+        waitingForRetry ->
+            Triple("في انتظار استقرار الاتصال", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.primary)
+        hasFailed && classifiedError?.isTemporary == true ->
+            Triple("توقف مؤقت بالاتصال", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.error)
+        hasFailed ->
+            Triple("يتطلب إجراءً في الإعدادات", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.error)
+        else -> Triple("متصل بـ Gemini (الخطة المجانية)", Icons.Outlined.CloudDone, StudioSuccess)
+    }
 
     Scaffold(
         topBar = {
@@ -106,8 +146,8 @@ fun PipelineScreen(
                 item {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(18.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
                     ) {
                         Column(
                             modifier = Modifier.padding(16.dp),
@@ -138,17 +178,44 @@ fun PipelineScreen(
                                     .height(8.dp)
                             )
                             if (totalPages > 0) {
+                                val retrySegment = if (retryNeededPages > 0) " • تحتاج إعادة محاولة: $retryNeededPages" else ""
                                 Text(
-                                    text = "الصفحات: $completedPages مكتملة • $remainingPages متبقية من $totalPages",
+                                    text = "المكتملة: $completedPages • المتبقية: $remainingPages$retrySegment (من $totalPages)",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                            if (isProcessing) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
-                                ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(connIcon, contentDescription = null, tint = connTint, modifier = Modifier.size(16.dp))
+                                Text(
+                                    text = connLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = connTint
+                                )
+                            }
+                            if (activeStage != null && !waitingForRetry) {
+                                Text(
+                                    text = "المرحلة الحالية: ${strings.stageName(activeStage.id)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (completedPages > 0 && (hasFailed || waitingForRetry || !isProcessing)) {
+                                Text(
+                                    text = "البيانات المحفوظة آمنة: لن يُعاد إرسال الصفحات المكتملة ($completedPages).",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StudioSuccess
+                                )
+                            }
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (isProcessing && !hasFailed) {
                                     TextButton(
                                         onClick = onCancel,
                                         modifier = Modifier.testTag("pipeline_cancel_button")
@@ -156,17 +223,24 @@ fun PipelineScreen(
                                         Text("إيقاف مؤقت", color = MaterialTheme.colorScheme.error)
                                     }
                                 }
-                            } else if (canResume) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
-                                ) {
+                                if (needsSettingsAction && (hasFailed || !isLiveAiConnected)) {
+                                    OutlinedButton(
+                                        onClick = onOpenSettings,
+                                        modifier = Modifier.testTag("pipeline_open_settings_button"),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Icon(Icons.Outlined.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("فتح الإعدادات")
+                                    }
+                                }
+                                if (canResume) {
                                     Button(
                                         onClick = onResume,
                                         modifier = Modifier.testTag("pipeline_resume_button"),
                                         shape = RoundedCornerShape(10.dp)
                                     ) {
-                                        Text("استئناف من آخر صفحة محفوظة")
+                                        Text(if (completedPages > 0) "استئناف الصفحات المتبقية فقط" else "استئناف المعالجة")
                                     }
                                 }
                             }
@@ -174,16 +248,56 @@ fun PipelineScreen(
                     }
                 }
 
+                if (classifiedError != null && (hasFailed || waitingForRetry)) {
+                    item {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (waitingForRetry || classifiedError.isTemporary) {
+                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+                            } else {
+                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f)
+                            }
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = when {
+                                        waitingForRetry -> "مشكلة مؤقتة — سيعيد التطبيق المحاولة تلقائيًا"
+                                        classifiedError.isTemporary -> "مشكلة مؤقتة — يمكن الاستئناف بأمان"
+                                        else -> "يتطلب تدخلاً قبل الاستئناف"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = if (waitingForRetry || classifiedError.isTemporary) {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onErrorContainer
+                                    }
+                                )
+                                Text(
+                                    text = classifiedError.userMessageAr,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                }
+
                 items(document.stages, key = { it.id.name }) { stage ->
+                    val stageWaitingRetry = stage.status == StageStatus.RUNNING && !stage.errorDetail.isNullOrBlank()
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(14.dp),
                         color = MaterialTheme.colorScheme.surface,
                         border = BorderStroke(
                             1.dp,
-                            when (stage.status) {
-                                StageStatus.RUNNING -> MaterialTheme.colorScheme.primary
-                                StageStatus.FAILED -> MaterialTheme.colorScheme.error
+                            when {
+                                stageWaitingRetry -> MaterialTheme.colorScheme.secondary
+                                stage.status == StageStatus.RUNNING -> MaterialTheme.colorScheme.primary
+                                stage.status == StageStatus.FAILED -> MaterialTheme.colorScheme.error
                                 else -> MaterialTheme.colorScheme.outlineVariant
                             }
                         )
@@ -204,9 +318,6 @@ fun PipelineScreen(
                                     if (stage.message.isNotBlank()) {
                                         Text(stage.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
-                                    if (!stage.errorDetail.isNullOrBlank()) {
-                                        Text(stage.errorDetail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                                    }
                                 }
                                 if (stage.durationMs > 0L) {
                                     Text(
@@ -217,10 +328,19 @@ fun PipelineScreen(
                                 }
                             }
                             if (stage.status == StageStatus.FAILED) {
-                                TextButton(onClick = { onRetryStage(stage.id) }) {
+                                TextButton(
+                                    onClick = { onRetryStage(stage.id) },
+                                    modifier = Modifier.testTag("pipeline_retry_stage_${stage.id.name}")
+                                ) {
                                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text(strings.retryStage)
+                                    Text(
+                                        if (stage.id == StageId.OCR_LAYOUT && completedPages > 0) {
+                                            "استكمال الصفحات المتبقية ($remainingPages)"
+                                        } else {
+                                            strings.retryStage
+                                        }
+                                    )
                                 }
                             }
                         }

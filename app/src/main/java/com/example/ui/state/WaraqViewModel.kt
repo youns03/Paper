@@ -14,6 +14,7 @@ import androidx.work.WorkManager
 import androidx.work.workDataOf
 import com.example.core.prefs.UserPreferencesRepository
 import com.example.core.prefs.UserPrefs
+import com.example.data.ai.AndroidNetworkMonitor
 import com.example.data.ai.GeminiDocumentAiRepository
 import com.example.data.ai.GeminiConnectionResult
 import com.example.data.local.AppDatabase
@@ -80,6 +81,9 @@ data class PendingImport(
 class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     private val prefsRepo = UserPreferencesRepository(application)
     private val db = AppDatabase.getInstance(application)
+    private val networkMonitor = AndroidNetworkMonitor(application)
+    val isOnline: StateFlow<Boolean> = networkMonitor.isOnline
+
     @Volatile
     private var currentGeminiApiKey: String = ""
     @Volatile
@@ -89,7 +93,8 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     private val aiRepo = GeminiDocumentAiRepository(
         apiKeyProvider = { currentGeminiApiKey },
         modelProvider = { currentGeminiModel },
-        freeTierModeProvider = { currentGeminiFreeTierMode }
+        freeTierModeProvider = { currentGeminiFreeTierMode },
+        isNetworkAvailable = { networkMonitor.isCurrentlyOnline() }
     )
     private val repo = ProjectRepository(application, db.projectDao(), aiRepo)
 
@@ -114,6 +119,11 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         refreshStorageUsage()
+    }
+
+    override fun onCleared() {
+        networkMonitor.dispose()
+        super.onCleared()
     }
 
     val projects: StateFlow<List<ProjectSummary>> = repo.projectSummaries.stateIn(
@@ -352,9 +362,13 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun retryPipelineFrom(stageId: StageId) {
-        if (_isProcessing.value) return
         val doc = _activeDocument.value ?: return
-        executePipeline(doc, _lastIsBuiltInSample.value, stageId, forceStartStage = true)
+        val hasFailedStage = doc.stages.any { it.status == com.example.domain.model.StageStatus.FAILED }
+        if (_isProcessing.value && !hasFailedStage) return
+        // When resuming OCR_LAYOUT, keep all completed pages untouched (forceStartStage = false
+        // if resuming OCR_LAYOUT so completed stages and pages are never re-run needlessly).
+        val shouldForce = stageId != StageId.OCR_LAYOUT
+        executePipeline(doc, _lastIsBuiltInSample.value, stageId, forceStartStage = shouldForce)
     }
 
     fun cancelProcessing() {
@@ -381,8 +395,9 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resumeProcessing() {
-        if (_isProcessing.value) return
         val doc = _activeDocument.value ?: return
+        val hasFailedStage = doc.stages.any { it.status == com.example.domain.model.StageStatus.FAILED }
+        if (_isProcessing.value && !hasFailedStage) return
         val nextStage = StageId.entries.firstOrNull { id ->
             val st = doc.stages.firstOrNull { it.id == id }?.status
                 ?: com.example.domain.model.StageStatus.PENDING

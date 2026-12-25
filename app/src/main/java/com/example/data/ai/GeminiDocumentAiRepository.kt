@@ -16,7 +16,10 @@ import com.example.domain.model.RewriteResult
 import com.example.domain.model.TableData
 import com.example.domain.model.TextDirection
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -27,19 +30,38 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
-import java.util.concurrent.TimeUnit
 
-data class GeminiConnectionResult(val success: Boolean, val message: String)
+data class GeminiConnectionResult(
+    val success: Boolean,
+    val message: String,
+    val state: GeminiConnectionState = if (success) GeminiConnectionState.ONLINE else GeminiConnectionState.UNKNOWN_ERROR
+)
 
 /**
- * Direct Android client for Gemini Developer API. Each successful OCR page is
- * checkpointed by ProjectRepository before the next page batch is requested.
+ * Direct Android client for Gemini Developer API (official Google AI Studio Free Tier,
+ * no billing required).
+ *
+ * All network requests flow through one centralized transport ([executeJsonRequest]) backed by:
+ * - Shared [GeminiHttpClient] (single OkHttp connection pool + resilient DNS/DoH fallback).
+ * - [GeminiNetworkPolicy.executeWithRetry] (offline guard, Exponential Backoff + Jitter,
+ *   Retry-After / JSON retryDelay compliance, pool eviction on DNS/socket/timeout failures).
+ * - Strict error separation (DNS, Offline, Timeout, 429 RPM, Daily RPD, limit:0, 401/403, 5xx).
+ * - Secret redaction so API keys never leak into error messages, Room, or logs.
+ * - Per-page checkpointing and strict idempotency so completed pages are never re-sent.
  */
 class GeminiDocumentAiRepository(
     private val apiKeyProvider: () -> String,
     private val modelProvider: () -> String = { DEFAULT_MODEL },
-    private val freeTierModeProvider: () -> Boolean = { true }
+    private val freeTierModeProvider: () -> Boolean = { true },
+    private val httpClient: OkHttpClient = GeminiHttpClient.client,
+    private val baseUrl: String = DEFAULT_BASE_URL,
+    private val isNetworkAvailable: () -> Boolean = { true },
+    private val onEvictConnections: () -> Unit = GeminiHttpClient::evictIdleConnections,
+    private val retryDelayFn: suspend (Long) -> Unit = { delay(it) },
+    private val batchDelayFn: suspend (Long) -> Unit = { delay(it) },
+    private val imageEncoder: (DocumentPage) -> String = ::encodePageImageBase64
 ) : DocumentAiRepository {
+
     companion object {
         const val DEFAULT_MODEL = "gemini-3.8-flash"
         val SUPPORTED_MODELS: List<String> = listOf(
@@ -48,23 +70,54 @@ class GeminiDocumentAiRepository(
             "gemini-3.1-flash-lite",
             "gemini-3-flash-preview"
         )
+        const val DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
         const val FREE_TIER_BATCH_DELAY_MS = 4_500L
-        private const val URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+        private const val API_REVISION = "2026-05-20"
         private const val BATCH_SIZE = 2
         private const val MAX_ATTEMPTS = 3
         private const val MAX_IMAGE_EDGE = 2400
+
+        private fun encodePageImageBase64(page: DocumentPage): String {
+            val path = sequenceOf(page.enhancedImagePath, page.originalImagePath)
+                .filterNotNull()
+                .firstOrNull { it.isNotBlank() && File(it).isFile }
+                ?: throw IOException("صورة الصفحة ${page.pageIndex + 1} غير موجودة على الجهاز.")
+            val bitmap = BitmapFactory.decodeFile(path)
+                ?: throw IOException("تعذّر فتح صورة الصفحة: ${File(path).name}")
+            val resized: Bitmap = if (maxOf(bitmap.width, bitmap.height) > MAX_IMAGE_EDGE) {
+                val scale = MAX_IMAGE_EDGE.toFloat() / maxOf(bitmap.width, bitmap.height)
+                val scaled = Bitmap.createScaledBitmap(
+                    bitmap,
+                    (bitmap.width * scale).toInt().coerceAtLeast(1),
+                    (bitmap.height * scale).toInt().coerceAtLeast(1),
+                    true
+                )
+                bitmap.recycle()
+                scaled
+            } else {
+                bitmap
+            }
+            return try {
+                val stream = ByteArrayOutputStream()
+                if (!resized.compress(Bitmap.CompressFormat.JPEG, 91, stream)) {
+                    throw IOException("تعذّر ضغط صورة الصفحة.")
+                }
+                Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
+            } finally {
+                resized.recycle()
+            }
+        }
     }
+
+    // Serializes requests on this repository instance to prevent duplicate concurrent
+    // preflight/batch calls against Free Tier RPM limits.
+    private val requestMutex = Mutex()
+
+    private fun interactionsUrl(): String = "${baseUrl.trimEnd('/')}/v1beta/interactions"
+    private fun modelsUrl(): String = "${baseUrl.trimEnd('/')}/v1beta/models?pageSize=1000"
 
     private fun activeModel(overrideModel: String? = null): String =
         (overrideModel ?: modelProvider()).trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
-
-    private val http = OkHttpClient.Builder()
-        .dns(GeminiApiDns())
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(90, TimeUnit.SECONDS)
-        .readTimeout(150, TimeUnit.SECONDS)
-        .callTimeout(180, TimeUnit.SECONDS)
-        .build()
 
     override val isLiveAiConnected: Boolean get() = apiKeyProvider().isNotBlank()
     override val statusNotice: String
@@ -77,17 +130,21 @@ class GeminiDocumentAiRepository(
     suspend fun testConnection(candidateKey: String, candidateModel: String? = null): GeminiConnectionResult {
         val key = candidateKey.trim()
         val model = activeModel(candidateModel)
-        if (key.isBlank()) return GeminiConnectionResult(false, "أدخل مفتاح Gemini أولاً.")
+        if (key.isBlank()) {
+            return GeminiConnectionResult(false, "أدخل مفتاح Gemini المجاني أولاً.", GeminiConnectionState.AUTH_OR_CONFIG_ERROR)
+        }
         return try {
             verifyApiReady(key, model)
             GeminiConnectionResult(
                 true,
-                "نجح الاختبار الكامل: المفتاح مقبول، والنموذج $model متاح، وطلب توليد نص حقيقي يعمل."
+                "نجح الاختبار الكامل: الاتصال بـ Google مستقر، والمفتاح مقبول، والنموذج $model متاح ويعمل.",
+                GeminiConnectionState.ONLINE
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            GeminiConnectionResult(false, friendlyError(error))
+            val classified = GeminiNetworkPolicy.classifyThrowable(error, key)
+            GeminiConnectionResult(false, classified.userMessageAr, classified.state)
         }
     }
 
@@ -125,18 +182,34 @@ class GeminiDocumentAiRepository(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            Result.failure(IOException(friendlyError(error), error))
+            val classified = GeminiNetworkPolicy.classifyThrowable(error, key)
+            Result.failure(GeminiClassifiedException(classified, error))
         }
     }
 
-    /** Process only pages not marked complete; blank pages are marked complete too. */
+    /**
+     * Processes ONLY pages where `ocrCompleted == false`.
+     * Every completed page is checkpointed via [onPageCompleted] immediately before the next batch.
+     * Failures on a batch/page invoke [onPageFailed] so retry-needed pages are tracked accurately
+     * without ever overwriting or losing previously completed pages.
+     */
     suspend fun analyzeDocument(
         pages: List<DocumentPage>,
         selectedLanguages: List<String>,
-        onPageCompleted: suspend (DocumentPage, Int, Int) -> Unit
+        onPageCompleted: suspend (DocumentPage, Int, Int) -> Unit,
+        onPageFailed: suspend (Int, String) -> Unit = { _, _ -> }
     ): List<DocumentPage> {
         val key = apiKeyProvider().trim()
-        if (key.isBlank()) throw IOException("مفتاح Gemini المجاني غير محفوظ. افتح الإعدادات وأضف المفتاح من Google AI Studio.")
+        if (key.isBlank()) {
+            throw GeminiClassifiedException(
+                ClassifiedGeminiError(
+                    state = GeminiConnectionState.AUTH_OR_CONFIG_ERROR,
+                    userMessageAr = "مفتاح Gemini المجاني غير محفوظ. افتح الإعدادات وأضف المفتاح من Google AI Studio.",
+                    isTemporary = false,
+                    retryable = false
+                )
+            )
+        }
         val result = pages.toMutableList()
         val pending = pages.filterNot { it.ocrCompleted }
         var completed = pages.count { it.ocrCompleted }
@@ -144,33 +217,48 @@ class GeminiDocumentAiRepository(
 
         val model = activeModel()
         val freeTierMode = freeTierModeProvider()
-        // Use the non-generative catalog check here so Free Tier daily quota (RPD)
-        // is reserved exclusively for real document pages instead of burning a request on preflight.
+
+        // Non-generative model catalog check (now routed through the unified retry/DNS/offline layer)
+        // so Free Tier daily quota (RPD) is reserved strictly for real document pages.
         verifyModelAvailable(key, model)
 
         val batches = pending.chunked(BATCH_SIZE)
         for ((batchIndex, batch) in batches.withIndex()) {
             if (batchIndex > 0 && freeTierMode) {
-                delay(FREE_TIER_BATCH_DELAY_MS)
+                batchDelayFn(FREE_TIER_BATCH_DELAY_MS)
             }
+
             val parsed: Map<Int, List<DocumentBlock>> = try {
                 requestBatch(key, model, batch, selectedLanguages)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (batchError: Exception) {
-                // Stop immediately on quota exhaustion / billing / auth / location errors
-                // instead of wasting extra requests retrying individual pages.
-                if (batch.size == 1 || !isRecoverableBatchParseError(batchError)) throw batchError
+                val classified = GeminiNetworkPolicy.classifyThrowable(batchError, key)
+                if (batch.size == 1 || !isRecoverableBatchParseError(batchError)) {
+                    batch.forEach { onPageFailed(it.pageIndex, classified.userMessageAr) }
+                    throw GeminiClassifiedException(classified, batchError)
+                }
+                // Partial parse error: retry each page individually so one difficult page
+                // never blocks or discards the other completed page.
                 val recovered = linkedMapOf<Int, List<DocumentBlock>>()
                 for (single in batch) {
-                    if (freeTierMode) delay(FREE_TIER_BATCH_DELAY_MS)
-                    val singleParsed = requestBatch(key, model, listOf(single), selectedLanguages)
-                    val blocks = singleParsed[single.pageIndex]
-                        ?: throw IOException("لم يُرجع Gemini نتيجة صالحة للصفحة ${single.pageIndex + 1}. الصفحات السابقة محفوظة.")
-                    recovered[single.pageIndex] = blocks
+                    if (freeTierMode) batchDelayFn(FREE_TIER_BATCH_DELAY_MS)
+                    try {
+                        val singleParsed = requestBatch(key, model, listOf(single), selectedLanguages)
+                        val blocks = singleParsed[single.pageIndex]
+                            ?: throw IOException("لم يُرجع Gemini نتيجة صالحة للصفحة ${single.pageIndex + 1}. الصفحات السابقة محفوظة.")
+                        recovered[single.pageIndex] = blocks
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (singleError: Exception) {
+                        val singleClassified = GeminiNetworkPolicy.classifyThrowable(singleError, key)
+                        onPageFailed(single.pageIndex, singleClassified.userMessageAr)
+                        throw GeminiClassifiedException(singleClassified, singleError)
+                    }
                 }
                 recovered
             }
+
             // Checkpoint every page returned by Gemini immediately before handling missing pages.
             val missing = mutableListOf<DocumentPage>()
             for (source in batch) {
@@ -179,7 +267,8 @@ class GeminiDocumentAiRepository(
                     val updated = source.copy(
                         blocks = blocks,
                         averageConfidence = if (blocks.isEmpty()) 0f else blocks.map { it.confidence }.average().toFloat(),
-                        ocrCompleted = true
+                        ocrCompleted = true,
+                        ocrError = null
                     )
                     val index = result.indexOfFirst { it.pageIndex == updated.pageIndex }
                     if (index >= 0) result[index] = updated
@@ -190,27 +279,35 @@ class GeminiDocumentAiRepository(
                 }
             }
             for (single in missing) {
-                if (freeTierMode) delay(FREE_TIER_BATCH_DELAY_MS)
-                val singleParsed = requestBatch(key, model, listOf(single), selectedLanguages)
-                val blocks = singleParsed[single.pageIndex]
-                    ?: throw IOException("لم يُرجع Gemini نتيجة صالحة للصفحة ${single.pageIndex + 1}. الصفحات السابقة محفوظة.")
-                val updated = single.copy(
-                    blocks = blocks,
-                    averageConfidence = if (blocks.isEmpty()) 0f else blocks.map { it.confidence }.average().toFloat(),
-                    ocrCompleted = true
-                )
-                val index = result.indexOfFirst { it.pageIndex == updated.pageIndex }
-                if (index >= 0) result[index] = updated
-                completed++
-                onPageCompleted(updated, completed, pages.size)
+                if (freeTierMode) batchDelayFn(FREE_TIER_BATCH_DELAY_MS)
+                try {
+                    val singleParsed = requestBatch(key, model, listOf(single), selectedLanguages)
+                    val blocks = singleParsed[single.pageIndex]
+                        ?: throw IOException("لم يُرجع Gemini نتيجة صالحة للصفحة ${single.pageIndex + 1}. الصفحات السابقة محفوظة.")
+                    val updated = single.copy(
+                        blocks = blocks,
+                        averageConfidence = if (blocks.isEmpty()) 0f else blocks.map { it.confidence }.average().toFloat(),
+                        ocrCompleted = true,
+                        ocrError = null
+                    )
+                    val index = result.indexOfFirst { it.pageIndex == updated.pageIndex }
+                    if (index >= 0) result[index] = updated
+                    completed++
+                    onPageCompleted(updated, completed, pages.size)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (singleError: Exception) {
+                    val singleClassified = GeminiNetworkPolicy.classifyThrowable(singleError, key)
+                    onPageFailed(single.pageIndex, singleClassified.userMessageAr)
+                    throw GeminiClassifiedException(singleClassified, singleError)
+                }
             }
         }
         return result
     }
 
     private fun isRecoverableBatchParseError(error: Exception): Boolean {
-        val httpError = error as? GeminiHttpException ?: error.cause as? GeminiHttpException
-        if (httpError != null) return false
+        if (error is GeminiClassifiedException || error is RetryHintException) return false
         val msg = error.message.orEmpty()
         return msg.contains("JSON", ignoreCase = true) ||
             msg.contains("لم يُرجع", ignoreCase = true) ||
@@ -228,11 +325,9 @@ class GeminiDocumentAiRepository(
             JSONObject().put("type", "text").put("text", ocrPrompt(batch, selectedLanguages))
         )
         batch.forEach { page ->
-            val path = sequenceOf(page.enhancedImagePath, page.originalImagePath)
-                .filterNotNull().firstOrNull { it.isNotBlank() && File(it).isFile }
-                ?: throw IOException("صورة الصفحة ${page.pageIndex + 1} غير موجودة على الجهاز.")
+            val encoded = imageEncoder(page)
             input.put(JSONObject().put("type", "text").put("text", "The next image is page_index=${page.pageIndex}."))
-            input.put(JSONObject().put("type", "image").put("data", imageBase64(File(path))).put("mime_type", "image/jpeg"))
+            input.put(JSONObject().put("type", "image").put("data", encoded).put("mime_type", "image/jpeg"))
         }
         return parsePages(post(key, input, responseFormat(), model), model)
     }
@@ -247,10 +342,12 @@ class GeminiDocumentAiRepository(
 
     override suspend fun rewriteText(request: RewriteRequest): RewriteResult {
         val key = apiKeyProvider().trim()
-        if (key.isBlank()) return RewriteResult(
-            request.originalText, "", request.mode, true, statusNotice,
-            QualityEngine.checkSensitivePreservation(request.originalText, request.originalText, request.protectedTerms)
-        )
+        if (key.isBlank()) {
+            return RewriteResult(
+                request.originalText, "", request.mode, true, statusNotice,
+                QualityEngine.checkSensitivePreservation(request.originalText, request.originalText, request.protectedTerms)
+            )
+        }
         val prompt = buildString {
             appendLine("You are a careful professional document editor.")
             appendLine("Perform this operation: ${request.mode.name}.")
@@ -301,26 +398,28 @@ class GeminiDocumentAiRepository(
         val block = JSONObject().put("type", "object").put("additionalProperties", false)
             .put("properties", JSONObject()
                 .put("type", JSONObject().put("type", "string").put("enum", JSONArray(listOf(
-                    "heading_1","heading_2","heading_3","paragraph","bullet_list","numbered_list",
-                    "table","quote","footnote","header","footer"
+                    "heading_1", "heading_2", "heading_3", "paragraph", "bullet_list", "numbered_list",
+                    "table", "quote", "footnote", "header", "footer"
                 ))))
                 .put("text", JSONObject().put("type", "string"))
                 .put("language", JSONObject().put("type", "string"))
                 .put("confidence", JSONObject().put("type", "number"))
                 .put("reading_order", JSONObject().put("type", "integer"))
                 .put("bbox", JSONObject().put("type", "array").put("items", JSONObject().put("type", "number")))
-                .put("direction", JSONObject().put("type", "string").put("enum", JSONArray(listOf("rtl","ltr","auto"))))
+                .put("direction", JSONObject().put("type", "string").put("enum", JSONArray(listOf("rtl", "ltr", "auto"))))
                 .put("table_rows", JSONObject().put("type", "array").put("items", JSONObject()
                     .put("type", "array").put("items", JSONObject().put("type", "string"))))
                 .put("table_has_header", JSONObject().put("type", "boolean"))
                 .put("table_is_rtl", JSONObject().put("type", "boolean")))
-            .put("required", JSONArray(listOf("type","text","language","confidence","reading_order","bbox",
-                "direction","table_rows","table_has_header","table_is_rtl")))
+            .put("required", JSONArray(listOf(
+                "type", "text", "language", "confidence", "reading_order", "bbox",
+                "direction", "table_rows", "table_has_header", "table_is_rtl"
+            )))
         val page = JSONObject().put("type", "object").put("additionalProperties", false)
             .put("properties", JSONObject()
                 .put("page_index", JSONObject().put("type", "integer"))
                 .put("blocks", JSONObject().put("type", "array").put("items", block)))
-            .put("required", JSONArray(listOf("page_index","blocks")))
+            .put("required", JSONArray(listOf("page_index", "blocks")))
         val schema = JSONObject().put("type", "object").put("additionalProperties", false)
             .put("properties", JSONObject().put("pages", JSONObject().put("type", "array").put("items", page)))
             .put("required", JSONArray(listOf("pages")))
@@ -376,70 +475,65 @@ class GeminiDocumentAiRepository(
         val text = j.optString("text").ifBlank { rows.joinToString("\n") { it.joinToString(" | ") } }
         val bbox = j.optJSONArray("bbox") ?: JSONArray()
         fun coord(i: Int, fallback: Float) =
-            bbox.optDouble(i, fallback.toDouble()).toFloat().takeIf { it.isFinite() }?.coerceIn(0f,1f) ?: fallback
-        val left=coord(0,0f); val top=coord(1,0f)
-        val right=coord(2,1f).coerceAtLeast(left); val bottom=coord(3,1f).coerceAtLeast(top)
+            bbox.optDouble(i, fallback.toDouble()).toFloat().takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: fallback
+        val left = coord(0, 0f)
+        val top = coord(1, 0f)
+        val right = coord(2, 1f).coerceAtLeast(left)
+        val bottom = coord(3, 1f).coerceAtLeast(top)
         val direction = when (j.optString("direction").lowercase()) {
             "rtl" -> TextDirection.RTL
             "ltr" -> TextDirection.LTR
             else -> TextDirection.AUTO
         }
-        val language = when (j.optString("language","und").lowercase()) {
-            "ara","ar" -> "ar"; "fra","fr" -> "fr"; "eng","en" -> "en"
-            else -> j.optString("language","und")
+        val language = when (j.optString("language", "und").lowercase()) {
+            "ara", "ar" -> "ar"
+            "fra", "fr" -> "fr"
+            "eng", "en" -> "en"
+            else -> j.optString("language", "und")
         }
         return DocumentBlock(
-            type=type, text=text, originalText=text, language=language,
-            confidence=j.optDouble("confidence",0.0).toFloat().coerceIn(0f,1f),
-            readingOrder=j.optInt("reading_order",order),
-            boundingBox=BoundingBox(left,top,right,bottom),
-            style=BlockStyle(
-                fontSizeSp=when(type) {
-                    BlockType.HEADING_1 -> 20f; BlockType.HEADING_2 -> 17f; BlockType.HEADING_3 -> 15f
+            type = type,
+            text = text,
+            originalText = text,
+            language = language,
+            confidence = j.optDouble("confidence", 0.0).toFloat().coerceIn(0f, 1f),
+            readingOrder = j.optInt("reading_order", order),
+            boundingBox = BoundingBox(left, top, right, bottom),
+            style = BlockStyle(
+                fontSizeSp = when (type) {
+                    BlockType.HEADING_1 -> 20f
+                    BlockType.HEADING_2 -> 17f
+                    BlockType.HEADING_3 -> 15f
                     else -> 13.5f
                 },
-                isBold=type in setOf(BlockType.HEADING_1,BlockType.HEADING_2,BlockType.HEADING_3),
-                alignment=BlockAlignment.START, direction=direction
+                isBold = type in setOf(BlockType.HEADING_1, BlockType.HEADING_2, BlockType.HEADING_3),
+                alignment = BlockAlignment.START,
+                direction = direction
             ),
-            tableData=table, sourceNote="gemini:$model", isVerified=false
+            tableData = table,
+            sourceNote = "gemini:$model",
+            isVerified = false
         )
     }
 
-    private fun imageBase64(file: File): String {
-        val bitmap = BitmapFactory.decodeFile(file.absolutePath)
-            ?: throw IOException("تعذّر فتح صورة الصفحة: ${file.name}")
-        val resized: Bitmap
-        if (maxOf(bitmap.width,bitmap.height) > MAX_IMAGE_EDGE) {
-            val scale=MAX_IMAGE_EDGE.toFloat()/maxOf(bitmap.width,bitmap.height)
-            resized=Bitmap.createScaledBitmap(bitmap,(bitmap.width*scale).toInt().coerceAtLeast(1),
-                (bitmap.height*scale).toInt().coerceAtLeast(1),true)
-            bitmap.recycle()
-        } else resized=bitmap
-        return try {
-            val stream=ByteArrayOutputStream()
-            if (!resized.compress(Bitmap.CompressFormat.JPEG,91,stream)) throw IOException("تعذّر ضغط صورة الصفحة.")
-            Base64.encodeToString(stream.toByteArray(),Base64.NO_WRAP)
-        } finally { resized.recycle() }
-    }
-
     /**
-     * Non-generative availability check used before OCR batches so we never burn
-     * a Free Tier daily request (RPD) before sending real document pages.
+     * Non-generative availability check routed through the unified retry/DNS/offline layer.
      */
     private suspend fun verifyModelAvailable(key: String, model: String) {
         val models = fetchAvailableModels(key)
         if (model !in models) {
-            throw IOException(
-                "المفتاح وصل إلى Gemini، لكن النموذج $model غير متاح لهذا المشروع. " +
-                    "لم تُرسل صور الصفحات. افتح الإعدادات واضغط «جلب النماذج المتاحة لمفتاحي» واختر نموذجًا متاحًا."
+            throw GeminiClassifiedException(
+                ClassifiedGeminiError(
+                    state = GeminiConnectionState.AUTH_OR_CONFIG_ERROR,
+                    userMessageAr = "المفتاح وصل إلى Gemini، لكن النموذج $model غير متاح لهذا المشروع. " +
+                        "لم تُرسل صور الصفحات. افتح الإعدادات واضغط «جلب النماذج المتاحة» واختر نموذجًا متاحًا.",
+                    isTemporary = false,
+                    retryable = false
+                )
             )
         }
     }
 
-    /**
-     * Full preflight used by the explicit "اختبار المفتاح" button: checks model catalog
-     * and sends one tiny text generation request.
-     */
     private suspend fun verifyApiReady(key: String, model: String = activeModel()) {
         verifyModelAvailable(key, model)
         val marker = post(
@@ -454,39 +548,22 @@ class GeminiDocumentAiRepository(
         }
     }
 
-    /**
-     * Catalog lookup is non-generative and detects location/API access errors.
-     * The separate tiny generation above verifies the selected model can run.
-     */
     private suspend fun fetchAvailableModels(key: String): Set<String> {
         val request = Request.Builder()
-            .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000")
+            .url(modelsUrl())
             .header("x-goog-api-key", key)
             .header("Content-Type", "application/json")
             .get()
             .build()
 
-        return try {
-            withContext(kotlinx.coroutines.Dispatchers.IO) {
-                http.newCall(request).execute().use { response ->
-                    val raw = response.body?.string().orEmpty()
-                    if (!response.isSuccessful) {
-                        throw GeminiHttpException(response.code, response.header("Retry-After"), raw)
-                    }
-                    val models = JSONObject(raw).optJSONArray("models")
-                        ?: throw IOException("لم تُرجع Gemini قائمة النماذج المتاحة.")
-                    buildSet {
-                        for (index in 0 until models.length()) {
-                            val name = models.optJSONObject(index)?.optString("name").orEmpty()
-                            if (name.isNotBlank()) add(name.removePrefix("models/"))
-                        }
-                    }
-                }
+        val raw = executeJsonRequest(request, key)
+        val models = JSONObject(raw).optJSONArray("models")
+            ?: throw IOException("لم تُرجع Gemini قائمة النماذج المتاحة.")
+        return buildSet {
+            for (index in 0 until models.length()) {
+                val name = models.optJSONObject(index)?.optString("name").orEmpty()
+                if (name.isNotBlank()) add(name.removePrefix("models/"))
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: GeminiHttpException) {
-            throw IOException(error.userMessage(), error)
         }
     }
 
@@ -496,45 +573,101 @@ class GeminiDocumentAiRepository(
         format: JSONObject? = null,
         model: String = activeModel()
     ): String {
-        val body=JSONObject()
+        val body = JSONObject()
             .put("model", model)
             .put("input", input)
             .put("store", false)
-        if (format != null) body.put("response_format",format)
-        val request=Request.Builder().url(URL).header("x-goog-api-key",key)
-            .header("Api-Revision", "2026-05-20")
-            .header("Content-Type","application/json")
-            .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
-        var last: Exception?=null
-        for (attempt in 0 until MAX_ATTEMPTS) {
-            try {
-                val raw=withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    http.newCall(request).execute().use { response ->
-                        val text=response.body?.string().orEmpty()
-                        if (response.isSuccessful) text
-                        else throw GeminiHttpException(response.code,response.header("Retry-After"),text)
+        if (format != null) body.put("response_format", format)
+        val request = Request.Builder()
+            .url(interactionsUrl())
+            .header("x-goog-api-key", key)
+            .header("Api-Revision", API_REVISION)
+            .header("Content-Type", "application/json")
+            .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        val raw = executeJsonRequest(request, key)
+        val root = JSONObject(raw)
+        val answer = root.optString("output_text").takeIf { it.isNotBlank() } ?: extractOutput(root)
+        if (answer.isBlank()) throw IOException("أعاد Gemini استجابة فارغة.")
+        return answer
+    }
+
+    /**
+     * Single centralized HTTP execution path for every Gemini call.
+     * Serializes requests via [requestMutex], checks connectivity before sending,
+     * applies DNS/DoH + pool eviction + Exponential Backoff with Jitter, respects
+     * Retry-After / JSON retryDelay, and redacts any API keys from errors.
+     */
+    private suspend fun executeJsonRequest(request: Request, activeKey: String): String =
+        requestMutex.withLock {
+            GeminiNetworkPolicy.executeWithRetry(
+                maxAttempts = MAX_ATTEMPTS,
+                activeKey = activeKey,
+                isNetworkAvailable = isNetworkAvailable,
+                onEvictConnections = onEvictConnections,
+                delayFn = retryDelayFn
+            ) {
+                withContext(Dispatchers.IO) {
+                    httpClient.newCall(request).execute().use { response ->
+                        val text = response.body?.string().orEmpty()
+                        if (response.isSuccessful) {
+                            text
+                        } else {
+                            val parsed = parseHttpFailure(
+                                status = response.code,
+                                retryAfterHeader = response.header("Retry-After"),
+                                body = text,
+                                activeKey = activeKey
+                            )
+                            throw RetryHintException(parsed.retryDelayMs, parsed.classified)
+                        }
                     }
                 }
-                val root=JSONObject(raw)
-                val answer=root.optString("output_text").takeIf { it.isNotBlank() } ?: extractOutput(root)
-                if (answer.isBlank()) throw IOException("أعاد Gemini استجابة فارغة.")
-                return answer
-            } catch (cancelled: CancellationException) { throw cancelled
-            } catch (error: GeminiHttpException) {
-                last=error
-                if (!error.retryable || attempt==MAX_ATTEMPTS-1 || error.quotaExhausted) throw IOException(error.userMessage(),error)
-                delay(error.retryDelayMs ?: 2_000L*(attempt+1))
-            } catch (error: IOException) {
-                last=error
-                if (attempt==MAX_ATTEMPTS-1) throw error
-                delay(1_500L*(attempt+1))
             }
         }
-        throw last ?: IOException("تعذّر الاتصال بخدمة Gemini.")
+
+    private data class ParsedHttpFailure(
+        val classified: ClassifiedGeminiError,
+        val retryDelayMs: Long?
+    )
+
+    private fun parseHttpFailure(
+        status: Int,
+        retryAfterHeader: String?,
+        body: String,
+        activeKey: String
+    ): ParsedHttpFailure {
+        val errorObject = runCatching { JSONObject(body).optJSONObject("error") }.getOrNull()
+        val detail = GeminiApiErrorClassifier.redactSecrets(
+            errorObject?.optString("message").orEmpty(),
+            activeKey
+        )
+        val apiStatus = errorObject?.optString("status").orEmpty()
+        val failure = GeminiApiErrorClassifier.classify(status, apiStatus, detail)
+        val retryDelayMs = GeminiApiErrorClassifier.parseRetryDelayMs(retryAfterHeader, body)
+
+        val state = when {
+            failure.message.contains("أهلية الموقع") -> GeminiConnectionState.LOCATION_DENIED
+            failure.billingRequired -> GeminiConnectionState.BILLING_REQUIRED
+            failure.quotaExhausted -> GeminiConnectionState.QUOTA_EXHAUSTED
+            status == 429 -> GeminiConnectionState.RATE_LIMITED
+            status in setOf(500, 502, 503, 504) -> GeminiConnectionState.SERVER_ERROR
+            status in setOf(400, 401, 403, 404) -> GeminiConnectionState.AUTH_OR_CONFIG_ERROR
+            else -> GeminiConnectionState.UNKNOWN_ERROR
+        }
+
+        val classified = ClassifiedGeminiError(
+            state = state,
+            userMessageAr = GeminiApiErrorClassifier.redactSecrets(failure.message, activeKey),
+            isTemporary = failure.retryable || state == GeminiConnectionState.QUOTA_EXHAUSTED,
+            retryable = failure.retryable,
+            shouldEvictPool = state == GeminiConnectionState.SERVER_ERROR
+        )
+        return ParsedHttpFailure(classified, retryDelayMs)
     }
 
     private fun extractOutput(root: JSONObject): String {
-        // Interactions API returns model text in steps[].content[].
         val text = StringBuilder()
         val steps = root.optJSONArray("steps")
         if (steps != null) {
@@ -553,7 +686,6 @@ class GeminiDocumentAiRepository(
         }
         if (text.isNotEmpty()) return text.toString()
 
-        // Defensive fallback for alternate response wrappers.
         val output = root.optJSONArray("output") ?: return ""
         for (i in 0 until output.length()) {
             val item = output.optJSONObject(i) ?: continue
@@ -567,34 +699,5 @@ class GeminiDocumentAiRepository(
             }
         }
         return text.toString()
-    }
-
-    private fun friendlyError(error: Exception): String {
-        val httpError=error.cause as? GeminiHttpException ?: error as? GeminiHttpException
-        return when {
-            httpError!=null -> httpError.userMessage()
-            error.message?.contains("Unable to resolve host",true)==true -> "تعذّر الوصول إلى Gemini. تحقق من اتصال الإنترنت."
-            error.message?.contains("timeout",true)==true -> "انتهت مهلة الاتصال بـ Gemini. أعد المحاولة عند استقرار الشبكة."
-            else -> error.message?.take(280) ?: "تعذّر اختبار مفتاح Gemini."
-        }
-    }
-
-    private class GeminiHttpException(
-        val status: Int,
-        retryAfter: String?,
-        body: String
-    ) : Exception() {
-        private val errorObject = runCatching {
-            JSONObject(body).optJSONObject("error")
-        }.getOrNull()
-        private val detail = errorObject?.optString("message").orEmpty()
-        private val apiStatus = errorObject?.optString("status").orEmpty()
-        private val failure = GeminiApiErrorClassifier.classify(status, apiStatus, detail)
-
-        val retryable: Boolean = failure.retryable
-        val quotaExhausted: Boolean = failure.quotaExhausted
-        val retryDelayMs: Long? = GeminiApiErrorClassifier.parseRetryDelayMs(retryAfter, body)
-
-        fun userMessage(): String = failure.message
     }
 }

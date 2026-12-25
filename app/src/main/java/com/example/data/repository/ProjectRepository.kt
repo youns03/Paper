@@ -500,6 +500,9 @@ class ProjectRepository(
         if (startIndex <= 3) {
             val t0 = System.currentTimeMillis()
             val pendingPageCount = doc.pages.count { !it.ocrCompleted }
+            val completedBefore = doc.pages.count { it.ocrCompleted }
+            val totalPageCount = doc.pages.size.coerceAtLeast(1)
+            val realFraction = (completedBefore.toFloat() / totalPageCount).coerceIn(0f, 0.99f)
             val geminiRepo = aiRepository as? GeminiDocumentAiRepository
 
             when {
@@ -515,14 +518,14 @@ class ProjectRepository(
                 }
 
                 geminiRepo == null || !geminiRepo.isLiveAiConnected -> {
-                    val message = "توجد $pendingPageCount صفحة مصوّرة أو معقدة تحتاج OCR عبر Gemini. أضف مفتاح Gemini من الإعدادات ثم استأنف المعالجة."
+                    val message = "توجد $pendingPageCount صفحة مصوّرة أو معقدة تحتاج OCR عبر Gemini. أضف مفتاح Google AI Studio المجاني من الإعدادات ثم استأنف المعالجة."
                     updateStage(
                         StageId.OCR_LAYOUT,
                         StageStatus.FAILED,
-                        1f,
+                        realFraction,
                         message,
                         System.currentTimeMillis() - t0,
-                        "Gemini API key is not configured for remaining image pages."
+                        "مفتاح Google AI Studio المجاني غير مضاف في الإعدادات. الصفحات الرقمية المكتملة محفوظة."
                     )
                     saveDocument(doc, status = "ERROR")
                 }
@@ -531,48 +534,92 @@ class ProjectRepository(
                     updateStage(
                         StageId.OCR_LAYOUT,
                         StageStatus.RUNNING,
-                        0.02f,
-                        "تم استخراج النص الرقمي محليًا؛ يجري الآن OCR للصفحات المصوّرة المتبقية عبر Gemini..."
+                        (0.02f + 0.93f * realFraction).coerceIn(0.02f, 0.99f),
+                        if (completedBefore > 0) {
+                            "استئناف OCR من الصفحة المتبقية — محفوظة مسبقًا: $completedBefore من ${doc.pages.size}"
+                        } else {
+                            "يجري الآن التعرف الضوئي للصفحات المصوّرة عبر Gemini..."
+                        }
                     )
                     try {
                         val analyzedPages = geminiRepo.analyzeDocument(
                             pages = doc.pages,
-                            selectedLanguages = doc.metadata.detectedLanguages
-                        ) { completedPage, completedCount, totalPages ->
-                            val updatedPages = doc.pages.map { page ->
-                                if (page.pageIndex == completedPage.pageIndex) completedPage else page
+                            selectedLanguages = doc.metadata.detectedLanguages,
+                            onPageCompleted = { completedPage, completedCount, totalPages ->
+                                val cleanPage = completedPage.copy(ocrError = null)
+                                val updatedPages = doc.pages.map { page ->
+                                    if (page.pageIndex == cleanPage.pageIndex) cleanPage else page
+                                }
+                                doc = doc.copy(pages = updatedPages, isPlaceholderAiUsed = false)
+                                // Durable page-level checkpoint after each successful Gemini page.
+                                savePageCheckpoint(doc, cleanPage, status = "PROCESSING")
+                                val progress = completedCount.toFloat() / totalPages.coerceAtLeast(1)
+                                updateStage(
+                                    StageId.OCR_LAYOUT,
+                                    StageStatus.RUNNING,
+                                    (0.05f + 0.9f * progress).coerceIn(0f, 0.99f),
+                                    "اكتمل OCR للصفحة ${cleanPage.pageIndex + 1} من $totalPages ($completedCount مكتملة)."
+                                )
+                            },
+                            onPageFailed = { failedPageIndex, errorMessage ->
+                                val updatedPages = doc.pages.map { page ->
+                                    if (page.pageIndex == failedPageIndex && !page.ocrCompleted) {
+                                        page.copy(ocrError = errorMessage)
+                                    } else {
+                                        page
+                                    }
+                                }
+                                doc = doc.copy(pages = updatedPages)
+                                val target = updatedPages.firstOrNull { it.pageIndex == failedPageIndex }
+                                if (target != null && !target.ocrCompleted) {
+                                    savePageCheckpoint(doc, target, status = "ERROR")
+                                }
                             }
-                            doc = doc.copy(pages = updatedPages, isPlaceholderAiUsed = false)
-                            // Durable page-level checkpoint after each successful Gemini page.
-                            savePageCheckpoint(doc, completedPage, status = "PROCESSING")
-                            val progress = completedCount.toFloat() / totalPages.coerceAtLeast(1)
+                        )
+                        val incompleteAfter = analyzedPages.count { !it.ocrCompleted }
+                        if (incompleteAfter > 0) {
+                            val updatedFraction = ((analyzedPages.size - incompleteAfter).toFloat() /
+                                analyzedPages.size.coerceAtLeast(1)).coerceIn(0f, 0.99f)
+                            doc = doc.copy(pages = analyzedPages, isPlaceholderAiUsed = false)
                             updateStage(
                                 StageId.OCR_LAYOUT,
-                                StageStatus.RUNNING,
-                                (0.05f + 0.9f * progress).coerceIn(0f, 0.99f),
-                                "اكتمل OCR للصفحة ${completedPage.pageIndex + 1} من $totalPages عبر Gemini."
+                                StageStatus.FAILED,
+                                updatedFraction,
+                                "لم تكتمل جميع الصفحات بعد ($incompleteAfter متبقية). جميع الصفحات المكتملة محفوظة.",
+                                System.currentTimeMillis() - t0,
+                                "يمكنك استئناف المعالجة لاستكمال الصفحات غير المكتملة فقط."
                             )
+                            saveDocument(doc, status = "ERROR")
+                        } else {
+                            doc = doc.copy(pages = analyzedPages, isPlaceholderAiUsed = false)
+                            val totalBlocks = analyzedPages.sumOf { it.blocks.size }
+                            updateStage(
+                                StageId.OCR_LAYOUT,
+                                StageStatus.COMPLETED,
+                                1f,
+                                "اكتمل استخراج $totalBlocks عنصرًا؛ شملت المعالجة المحلية وGemini ${analyzedPages.size} صفحة.",
+                                System.currentTimeMillis() - t0
+                            )
+                            saveDocument(doc, status = "PROCESSING")
                         }
-                        doc = doc.copy(pages = analyzedPages, isPlaceholderAiUsed = false)
-                        val totalBlocks = analyzedPages.sumOf { it.blocks.size }
-                        updateStage(
-                            StageId.OCR_LAYOUT,
-                            StageStatus.COMPLETED,
-                            1f,
-                            "اكتمل استخراج $totalBlocks عنصرًا؛ شملت المعالجة المحلية وGemini ${analyzedPages.size} صفحة.",
-                            System.currentTimeMillis() - t0
-                        )
-                        saveDocument(doc, status = "PROCESSING")
                     } catch (error: kotlinx.coroutines.CancellationException) {
                         throw error
                     } catch (error: Exception) {
+                        val classified = com.example.data.ai.GeminiNetworkPolicy.classifyThrowable(error)
+                        val doneNow = doc.pages.count { it.ocrCompleted }
+                        val progressNow = (doneNow.toFloat() / doc.pages.size.coerceAtLeast(1)).coerceIn(0f, 0.99f)
+                        val statusSummary = if (classified.isTemporary) {
+                            "توقفت المعالجة مؤقتًا ($doneNow من ${doc.pages.size} مكتملة). جميع الصفحات السابقة محفوظة بأمان."
+                        } else {
+                            "توقفت المعالجة وتتطلب مراجعة ($doneNow من ${doc.pages.size} مكتملة). الصفحات السابقة محفوظة."
+                        }
                         updateStage(
                             StageId.OCR_LAYOUT,
                             StageStatus.FAILED,
-                            1f,
-                            "توقفت معالجة Gemini. الصفحات المكتملة محفوظة ويمكن استئناف الباقي.",
+                            progressNow,
+                            statusSummary,
                             System.currentTimeMillis() - t0,
-                            error.message ?: error.javaClass.simpleName
+                            classified.userMessageAr
                         )
                         saveDocument(doc, status = "ERROR")
                     }
@@ -580,9 +627,10 @@ class ProjectRepository(
             }
         }
 
-        // A failed OCR stage must remain an error; never present a document
+        // A failed or incomplete OCR stage must remain an error; never present a document
         // with no/partial extraction as a successful reconstructed project.
-        if (doc.stages.firstOrNull { it.id == StageId.OCR_LAYOUT }?.status == StageStatus.FAILED) {
+        val ocrStatus = doc.stages.firstOrNull { it.id == StageId.OCR_LAYOUT }?.status
+        if (ocrStatus == StageStatus.FAILED || doc.pages.any { !it.ocrCompleted }) {
             saveDocument(doc, status = "ERROR")
             return@withContext doc
         }

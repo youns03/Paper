@@ -165,7 +165,9 @@ data class DocumentPage(
     val averageConfidence: Float = 0f,
     val blocks: List<DocumentBlock> = emptyList(),
     /** True after a local text layer or Gemini has completely handled this page, including blank pages. */
-    val ocrCompleted: Boolean = false
+    val ocrCompleted: Boolean = false,
+    /** Classified error message when the latest OCR attempt for this page failed; cleared on success. */
+    val ocrError: String? = null
 )
 
 @JsonClass(generateAdapter = true)

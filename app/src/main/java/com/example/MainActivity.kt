@@ -100,6 +100,7 @@ private fun WaraqStudioApp(vm: WaraqViewModel = viewModel()) {
     val isExporting by vm.isExporting.collectAsStateWithLifecycle()
     val bannerMessage by vm.bannerMessage.collectAsStateWithLifecycle()
     val storageUsageBytes by vm.storageUsageBytes.collectAsStateWithLifecycle()
+    val isOnline by vm.isOnline.collectAsStateWithLifecycle()
 
     val strings = remember(prefs.language) { stringsFor(prefs.language) }
     val layoutDir = if (prefs.language.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
@@ -193,9 +194,12 @@ private fun WaraqStudioApp(vm: WaraqViewModel = viewModel()) {
                                 strings = strings,
                                 document = doc,
                                 isProcessing = isProcessing,
+                                isOnline = isOnline,
+                                isLiveAiConnected = vm.isLiveAiConnected,
                                 onRetryStage = vm::retryPipelineFrom,
                                 onCancel = vm::cancelProcessing,
                                 onResume = vm::resumeProcessing,
+                                onOpenSettings = { vm.navigateTo(AppScreen.Settings) },
                                 onOpenEditor = { vm.navigateTo(AppScreen.Editor) },
                                 onOpenCompare = { vm.navigateTo(AppScreen.Compare) },
                                 onBack = { vm.navigateTo(AppScreen.Home, clearStack = true) }

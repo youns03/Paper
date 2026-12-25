@@ -11,7 +11,9 @@ import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.example.core.prefs.UserPreferencesRepository
+import com.example.data.ai.AndroidNetworkMonitor
 import com.example.data.ai.GeminiDocumentAiRepository
+import com.example.data.ai.GeminiNetworkPolicy
 import com.example.data.local.AppDatabase
 import com.example.data.repository.ProjectRepository
 import com.example.domain.model.ProjectDocument
@@ -69,11 +71,18 @@ class DocumentProcessingWorker(
 
             val transient = listOf(
                 "تعذّر الوصول إلى gemini",
+                "تعذّر الوصول إلى خادم google",
+                "فشل تحليل اسم النطاق",
+                "لا يوجد اتصال فعّال بالإنترنت",
                 "انتهت مهلة الاتصال",
+                "انتهت مهلة استجابة",
+                "انقطع الاتصال أثناء",
                 "طلبات gemini كثيرة",
                 "خدمة gemini مشغولة",
+                "خادم gemini مشغول",
                 "temporarily unavailable",
                 "unable to resolve host",
+                "no address associated with hostname",
                 "sockettimeout",
                 "socketexception",
                 "connectexception",
@@ -104,14 +113,19 @@ class DocumentProcessingWorker(
 
         val database = AppDatabase.getInstance(applicationContext)
         val preferences = UserPreferencesRepository(applicationContext).prefsFlow.first()
+        val networkMonitor = AndroidNetworkMonitor(applicationContext)
         val aiRepository = GeminiDocumentAiRepository(
             apiKeyProvider = { preferences.geminiApiKey },
             modelProvider = { preferences.geminiModel },
-            freeTierModeProvider = { preferences.geminiFreeTierMode }
+            freeTierModeProvider = { preferences.geminiFreeTierMode },
+            isNetworkAvailable = { networkMonitor.isCurrentlyOnline() }
         )
         val repository = ProjectRepository(applicationContext, database.projectDao(), aiRepository)
         var document: ProjectDocument = repository.loadDocument(projectId)
-            ?: return Result.failure(workDataOf(KEY_ERROR to "تعذّر العثور على نسخة المشروع المحفوظة."))
+            ?: run {
+                networkMonitor.dispose()
+                return Result.failure(workDataOf(KEY_ERROR to "تعذّر العثور على نسخة المشروع المحفوظة."))
+            }
 
         val requestedStart = inputData.getString(KEY_START_STAGE)
             ?.let { name -> runCatching { StageId.valueOf(name) }.getOrNull() }
@@ -120,7 +134,10 @@ class DocumentProcessingWorker(
             requestedStart
         } else {
             nextIncompleteStage(document)
-        } ?: return Result.success()
+        } ?: run {
+            networkMonitor.dispose()
+            return Result.success()
+        }
 
         return try {
             setForeground(createForegroundInfo(projectId))
@@ -145,7 +162,31 @@ class DocumentProcessingWorker(
             if (failedStage != null) {
                 val failureMessage = failedStage.errorDetail?.takeIf { it.isNotBlank() }
                     ?: failedStage.message.ifBlank { "فشلت معالجة المستند." }
-                if (runAttemptCount < MAX_TRANSIENT_RETRIES && isRetryableFailure(failureMessage)) {
+                val shouldRetry = runAttemptCount < MAX_TRANSIENT_RETRIES && isRetryableFailure(failureMessage)
+                if (shouldRetry) {
+                    val waitMessage = "بانتظار استقرار الاتصال بـ Google — ستُستأنف تلقائيًا " +
+                        "(محاولة ${runAttemptCount + 1}/$MAX_TRANSIENT_RETRIES). جميع الصفحات المكتملة محفوظة."
+                    val waitingDoc = result.copy(
+                        stages = result.stages.map { stage ->
+                            if (stage.id == failedStage.id) {
+                                stage.copy(
+                                    status = StageStatus.RUNNING,
+                                    message = waitMessage,
+                                    errorDetail = failureMessage
+                                )
+                            } else stage
+                        }
+                    )
+                    repository.saveDocument(waitingDoc, status = "PROCESSING")
+                    setProgressAsync(
+                        workDataOf(
+                            KEY_PROGRESS_STAGE to failedStage.id.name,
+                            KEY_PROGRESS_COMPLETED_PAGES to waitingDoc.pages.count { it.ocrCompleted },
+                            KEY_PROGRESS_TOTAL_PAGES to waitingDoc.pages.size,
+                            KEY_PROGRESS_FRACTION to failedStage.progress,
+                            KEY_PROGRESS_MESSAGE to waitMessage
+                        )
+                    )
                     Result.retry()
                 } else {
                     Result.failure(workDataOf(KEY_ERROR to failureMessage))
@@ -164,23 +205,31 @@ class DocumentProcessingWorker(
             val latest = repository.loadDocument(projectId) ?: document
             val failedStageId = latest.stages.firstOrNull { it.status == StageStatus.RUNNING }?.id
                 ?: startFrom
-            val message = error.localizedMessage?.take(240)
-                ?: "حدث خطأ أثناء معالجة المستند."
-            val failed = latest.copy(
+            val classified = GeminiNetworkPolicy.classifyThrowable(error, preferences.geminiApiKey)
+            val shouldRetry = runAttemptCount < MAX_TRANSIENT_RETRIES &&
+                (classified.retryable || isRetryableFailure(classified.userMessageAr))
+            val updatedDoc = latest.copy(
                 stages = latest.stages.map { stage ->
                     if (stage.id == failedStageId) stage.copy(
-                        status = StageStatus.FAILED,
-                        message = "توقفت المعالجة. يمكنك استئنافها من هذه المرحلة دون فقدان الصفحات المكتملة.",
-                        errorDetail = message
+                        status = if (shouldRetry) StageStatus.RUNNING else StageStatus.FAILED,
+                        message = if (shouldRetry) {
+                            "بانتظار استقرار الاتصال بـ Google — ستُستأنف تلقائيًا " +
+                                "(محاولة ${runAttemptCount + 1}/$MAX_TRANSIENT_RETRIES). جميع الصفحات المكتملة محفوظة."
+                        } else {
+                            "توقفت المعالجة. يمكنك استئنافها من هذه المرحلة دون فقدان الصفحات المكتملة."
+                        },
+                        errorDetail = classified.userMessageAr
                     ) else stage
                 }
             )
-            repository.saveDocument(failed, status = "ERROR")
-            if (runAttemptCount < MAX_TRANSIENT_RETRIES && isRetryableFailure(message)) {
+            repository.saveDocument(updatedDoc, status = if (shouldRetry) "PROCESSING" else "ERROR")
+            if (shouldRetry) {
                 Result.retry()
             } else {
-                Result.failure(workDataOf(KEY_ERROR to message))
+                Result.failure(workDataOf(KEY_ERROR to classified.userMessageAr))
             }
+        } finally {
+            networkMonitor.dispose()
         }
     }
 
