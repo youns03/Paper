@@ -33,26 +33,39 @@ class OnnxPaddleOcrEngine(
     private var latinDict: List<String> = emptyList()
 
     override fun checkReadiness(requestedLanguages: List<String>): OcrEngineReadiness {
-        val wantsArabic = requestedLanguages.isEmpty() || requestedLanguages.any { it.lowercase().startsWith("ar") }
-        val wantsLatin = requestedLanguages.any {
-            val l = it.lowercase()
-            l.startsWith("fr") || l.startsWith("en")
-        }
+        val normalized = requestedLanguages.map { it.lowercase() }
+        val wantsArabic = normalized.isEmpty() || normalized.any { it.startsWith("ar") }
+        val wantsLatin = normalized.any { it.startsWith("fr") || it.startsWith("en") }
+
+        // This implementation loads one recognition model per document run; it does not
+        // dispatch individual regions between Arabic and Latin models yet. Do not report it
+        // ready for mixed-script documents, because that would send French/English crops
+        // through the Arabic recognizer (or vice versa).
+        if (wantsArabic && wantsLatin) return OcrEngineReadiness.MISSING_MODEL
+
         val arReady = modelStorage.isInstalled(ModelCatalog.onnxRecArabic) &&
             modelStorage.isInstalled(ModelCatalog.onnxDictArabic)
         val latinReady = modelStorage.isInstalled(ModelCatalog.onnxRecLatin) &&
             modelStorage.isInstalled(ModelCatalog.onnxDictLatin)
 
-        return if ((wantsArabic && arReady) || (wantsLatin && latinReady)) {
-            OcrEngineReadiness.READY
-        } else {
-            OcrEngineReadiness.MISSING_MODEL
+        val ready = when {
+            wantsArabic -> arReady
+            wantsLatin -> latinReady
+            else -> false
         }
+        return if (ready) OcrEngineReadiness.READY else OcrEngineReadiness.MISSING_MODEL
     }
 
     override fun missingModelsMessage(requestedLanguages: List<String>): String? {
         if (checkReadiness(requestedLanguages) == OcrEngineReadiness.READY) return null
-        return "نماذج PP-OCRv5 بصيغة ONNX غير مستوردة بعد (arabic_ppocrv5_mobile_rec.onnx + arabic_dict.txt)."
+        val normalized = requestedLanguages.map { it.lowercase() }
+        val mixed = normalized.any { it.startsWith("ar") } &&
+            normalized.any { it.startsWith("fr") || it.startsWith("en") }
+        return if (mixed) {
+            "محرك ONNX الحالي لا يبدّل بين نماذج العربية واللاتينية داخل المستند الواحد بعد؛ استخدم نموذج Tesseract متعدد اللغات لهذه المهمة."
+        } else {
+            "نماذج PP-OCRv5 بصيغة ONNX غير مستوردة بعد أو غير مكتملة للغة المطلوبة."
+        }
     }
 
     /**
