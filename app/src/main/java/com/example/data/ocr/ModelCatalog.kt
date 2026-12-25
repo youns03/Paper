@@ -233,11 +233,16 @@ object ModelCatalog {
         onnxTableSla
     )
 
-    fun tesseractLangCode(appLanguage: String): String = when (appLanguage.lowercase()) {
-        "ar", "ara" -> "ara"
-        "fr", "fra" -> "fra"
-        "en", "eng" -> "eng"
-        else -> "ara"
+    fun tesseractLangCode(appLanguage: String): String {
+        val normalized = appLanguage.trim().lowercase()
+            .substringBefore('-')
+            .substringBefore('_')
+        return when (normalized) {
+            "ar", "ara", "arabic" -> "ara"
+            "fr", "fra", "french" -> "fra"
+            "en", "eng", "english" -> "eng"
+            else -> "ara"
+        }
     }
 
     fun byId(id: String): OnDeviceModelSpec? = allModels.firstOrNull { it.id == id }
