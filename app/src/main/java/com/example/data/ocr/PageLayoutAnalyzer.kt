@@ -76,28 +76,17 @@ object PageLayoutAnalyzer {
             colorRich[i] = chroma > 40 && lum < 230
         }
 
-        val rowCounts = IntArray(sampleH)
-        val colCounts = IntArray(sampleW)
-        for (y in 0 until sampleH) {
-            val off = y * sampleW
-            for (x in 0 until sampleW) {
-                if (dark[off + x]) {
-                    rowCounts[y]++
-                    colCounts[x]++
-                }
-            }
-        }
-
-        // 1. Detect ruled tables using long continuous horizontal & vertical lines.
-        val hLineYs = findRuledLines(rowCounts, threshold = (sampleW * 0.42f).toInt(), minGap = 8)
-        val vLineXs = findRuledLines(colCounts, threshold = (sampleH * 0.20f).toInt(), minGap = 10)
         val regions = mutableListOf<LayoutRegion>()
 
-        val tableRegion: LayoutRegion? = if (hLineYs.size >= 3 && vLineXs.size >= 3) {
-            val tTop = (hLineYs.first().toFloat() / sampleH).coerceIn(0f, 1f)
-            val tBottom = (hLineYs.last().toFloat() / sampleH).coerceIn(tTop + 0.05f, 1f)
-            val tLeft = (vLineXs.first().toFloat() / sampleW).coerceIn(0f, 1f)
-            val tRight = (vLineXs.last().toFloat() / sampleW).coerceIn(tLeft + 0.05f, 1f)
+        // A dense row/column projection is not enough to prove that a page contains a
+        // table. Require continuous rules and connected intersections before splitting it
+        // into cells; otherwise keep it in the normal text-layout path.
+        val tableGrid = TableGridHeuristics.detect(dark, sampleW, sampleH)
+        val tableRegion: LayoutRegion? = tableGrid?.let { grid ->
+            val tTop = grid.rowBoundaries.first()
+            val tBottom = grid.rowBoundaries.last()
+            val tLeft = grid.colBoundaries.first()
+            val tRight = grid.colBoundaries.last()
             LayoutRegion(
                 id = "r_table_0",
                 type = BlockType.TABLE,
@@ -105,12 +94,9 @@ object PageLayoutAnalyzer {
                 readingOrder = 0,
                 columnIndex = 0,
                 direction = if (primaryIsRtl) TextDirection.RTL else TextDirection.LTR,
-                tableGrid = DetectedTableGrid(
-                    rowBoundaries = hLineYs.map { (it.toFloat() / sampleH).coerceIn(0f, 1f) },
-                    colBoundaries = vLineXs.map { (it.toFloat() / sampleW).coerceIn(0f, 1f) }
-                )
+                tableGrid = grid
             )
-        } else null
+        }
 
         // 2. Detect vertical column gutters across the body (excluding header/footer margins).
         val bodyTop = (sampleH * 0.08f).toInt()
