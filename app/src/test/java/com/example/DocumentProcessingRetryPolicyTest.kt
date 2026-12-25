@@ -54,6 +54,24 @@ class DocumentProcessingRetryPolicyTest {
 
 
     @Test
+    fun connectionResetIsRetriedFromSavedCheckpoint() {
+        assertTrue(
+            DocumentProcessingWorker.isRetryableFailure(
+                "Connection reset by peer"
+            )
+        )
+    }
+
+    @Test
+    fun unsupportedRegionIsNeverRetriedAsATransientNetworkFailure() {
+        assertFalse(
+            DocumentProcessingWorker.isRetryableFailure(
+                "HTTP 400 FAILED_PRECONDITION: User location is not supported for the API use."
+            )
+        )
+    }
+
+    @Test
     fun locationEligibilityFailureIsNotRetriedAutomatically() {
         assertFalse(
             DocumentProcessingWorker.isRetryableFailure(

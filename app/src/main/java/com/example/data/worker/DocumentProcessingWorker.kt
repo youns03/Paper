@@ -73,6 +73,12 @@ class DocumentProcessingWorker(
                 "sockettimeout",
                 "socketexception",
                 "connectexception",
+                "failed to connect",
+                "connection reset",
+                "connection shutdown",
+                "network is unreachable",
+                "no route to host",
+                "econnreset",
                 "timed out",
                 "http 429",
                 "http 500",
@@ -163,7 +169,11 @@ class DocumentProcessingWorker(
                 }
             )
             repository.saveDocument(failed, status = "ERROR")
-            Result.failure(workDataOf(KEY_ERROR to message))
+            if (runAttemptCount < MAX_TRANSIENT_RETRIES && isRetryableFailure(message)) {
+                Result.retry()
+            } else {
+                Result.failure(workDataOf(KEY_ERROR to message))
+            }
         }
     }
 
