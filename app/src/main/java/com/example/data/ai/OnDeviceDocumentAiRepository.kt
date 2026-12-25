@@ -145,7 +145,13 @@ class OnDeviceDocumentAiRepository(
             check(blocks.isNotEmpty()) {
                 "لم يتم استخراج أي منطقة نصية من الصفحة. لم تُعلَن الصفحة مكتملة حتى لا يُفقد محتواها بصمت؛ تحقق من جودة الصورة ونموذج OCR ثم أعد المحاولة."
             }
-            val requiresSourceFallback = blocks.any { block ->
+            // Evaluate the combined page text as well as individual blocks. Many tiny,
+            // individually plausible fragments can still form a completely corrupted page.
+            val combinedPageText = blocks
+                .filter { it.type != BlockType.IMAGE }
+                .joinToString(" ") { it.rawOcrText.ifBlank { it.text } }
+            val combinedTextIntegrity = OcrTextIntegrity.inspect(combinedPageText)
+            val requiresSourceFallback = combinedTextIntegrity.needsReview || blocks.any { block ->
                 val suspiciousTable = block.type == BlockType.TABLE &&
                     OcrTextIntegrity.inspect(
                         block.tableData?.rows?.flatten()?.joinToString(" ").orEmpty(),
@@ -159,7 +165,8 @@ class OnDeviceDocumentAiRepository(
                     }
             }
             if (requiresSourceFallback) {
-                val reasons = blocks.flatMap { it.uncertaintyReasons }.distinct().take(6)
+                val reasons = (blocks.flatMap { it.uncertaintyReasons } +
+                    combinedTextIntegrity.reasons).distinct().take(6)
                 return listOf(
                     DocumentBlock(
                         type = BlockType.IMAGE,
