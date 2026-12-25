@@ -90,7 +90,8 @@ class ModelStorageManager(
         val runtimeRoot = File(modelsRootDir, "runtime")
         val tessDataDir = File(runtimeRoot, "tessdata").apply { mkdirs() }
         val resolvedLangs = mutableListOf<String>()
-        var usedBest = false
+        // "best" is true only when every requested language uses tessdata_best.
+        var usedBest = true
 
         val normalizedLangs = requestedLangs.map { ModelCatalog.tesseractLangCode(it) }.distinct()
         val candidates = if (normalizedLangs.isEmpty()) listOf("ara") else normalizedLangs
@@ -111,7 +112,7 @@ class ModelStorageManager(
             val bestFile = bestSpec?.let { fileFor(it) }?.takeIf { isFileHealthy(it, bestSpec.minExpectedBytes) }
             val fastFile = fastSpec?.let { fileFor(it) }?.takeIf { isFileHealthy(it, fastSpec.minExpectedBytes) }
             val chosen = bestFile ?: fastFile ?: continue
-            if (bestFile != null) usedBest = true
+            if (bestFile == null) usedBest = false
 
             val target = File(tessDataDir, "$lang.traineddata")
             if (!target.isFile || target.length() != chosen.length()) {
