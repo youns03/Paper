@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.data.ai.GeminiApiErrorClassifier
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -44,7 +45,36 @@ class GeminiApiErrorClassifierTest {
 
         assertFalse(failure.retryable)
         assertTrue(failure.quotaExhausted)
-        assertTrue(failure.message.contains("حصة Gemini اليومية"))
+        assertFalse(failure.billingRequired)
+        assertTrue(failure.message.contains("حصة Gemini المجانية اليومية"))
+    }
+
+    @Test
+    fun freeTierBillingRequiredLimitZeroIsDetectedAndNotRetried() {
+        val failure = GeminiApiErrorClassifier.classify(
+            429,
+            "RESOURCE_EXHAUSTED",
+            "Quota exceeded for metric: generate_content_free_tier_requests, limit: 0"
+        )
+
+        assertFalse(failure.retryable)
+        assertTrue(failure.quotaExhausted)
+        assertTrue(failure.billingRequired)
+        assertTrue(failure.message.contains("غير مشمول في النسخة المجانية"))
+        assertTrue(failure.message.contains("بدون فاتورة"))
+    }
+
+    @Test
+    fun parsesRetryDelayFromHeaderAndJsonErrorDetails() {
+        assertEquals(15_000L, GeminiApiErrorClassifier.parseRetryDelayMs("15", "{}"))
+        assertEquals(
+            42_500L,
+            GeminiApiErrorClassifier.parseRetryDelayMs(
+                null,
+                """{"error":{"details":[{"@type":"RetryInfo","retryDelay":"42.5s"}]}}"""
+            )
+        )
+        assertEquals(65_000L, GeminiApiErrorClassifier.parseRetryDelayMs("120", "{}"))
     }
 
     @Test

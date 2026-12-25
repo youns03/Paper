@@ -35,14 +35,28 @@ data class GeminiConnectionResult(val success: Boolean, val message: String)
  * Direct Android client for Gemini Developer API. Each successful OCR page is
  * checkpointed by ProjectRepository before the next page batch is requested.
  */
-class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : DocumentAiRepository {
+class GeminiDocumentAiRepository(
+    private val apiKeyProvider: () -> String,
+    private val modelProvider: () -> String = { DEFAULT_MODEL },
+    private val freeTierModeProvider: () -> Boolean = { true }
+) : DocumentAiRepository {
     companion object {
         const val DEFAULT_MODEL = "gemini-3.8-flash"
+        val SUPPORTED_MODELS: List<String> = listOf(
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3-flash-preview"
+        )
+        const val FREE_TIER_BATCH_DELAY_MS = 4_500L
         private const val URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
         private const val BATCH_SIZE = 2
         private const val MAX_ATTEMPTS = 3
         private const val MAX_IMAGE_EDGE = 2400
     }
+
+    private fun activeModel(overrideModel: String? = null): String =
+        (overrideModel ?: modelProvider()).trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }
 
     private val http = OkHttpClient.Builder()
         .dns(GeminiApiDns())
@@ -55,24 +69,63 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
     override val isLiveAiConnected: Boolean get() = apiKeyProvider().isNotBlank()
     override val statusNotice: String
         get() = if (isLiveAiConnected) {
-            "Gemini مهيأ بمفتاح محفوظ على هذا الجهاز. يعتمد نجاح الطلبات على الاتصال وحصة حساب Google."
+            "النسخة المجانية الرسمية من Google AI Studio مفعّلة بمفتاح محفوظ على جهازك (${activeModel()})."
         } else {
-            "أضف مفتاح Gemini من Google AI Studio في الإعدادات لتفعيل OCR وإعادة الصياغة."
+            "أضف مفتاح Gemini المجاني من Google AI Studio (بدون فاتورة) في الإعدادات لتفعيل OCR وإعادة الصياغة."
         }
 
-    suspend fun testConnection(candidateKey: String): GeminiConnectionResult {
+    suspend fun testConnection(candidateKey: String, candidateModel: String? = null): GeminiConnectionResult {
         val key = candidateKey.trim()
+        val model = activeModel(candidateModel)
         if (key.isBlank()) return GeminiConnectionResult(false, "أدخل مفتاح Gemini أولاً.")
         return try {
-            verifyApiReady(key)
+            verifyApiReady(key, model)
             GeminiConnectionResult(
                 true,
-                "نجح الاختبار الكامل: المفتاح مقبول، والنموذج ${DEFAULT_MODEL} متاح، وطلب توليد نص حقيقي يعمل."
+                "نجح الاختبار الكامل: المفتاح مقبول، والنموذج $model متاح، وطلب توليد نص حقيقي يعمل."
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             GeminiConnectionResult(false, friendlyError(error))
+        }
+    }
+
+    /**
+     * Zero-quota model discovery for the user's Google AI Studio key.
+     * Prioritizes Flash-Lite and Flash models suitable for the Free Tier (no billing).
+     */
+    suspend fun loadAvailableModels(candidateKey: String): Result<List<String>> {
+        val key = candidateKey.trim()
+        if (key.isBlank()) return Result.failure(IOException("أدخل مفتاح Gemini المجاني أولاً."))
+        return try {
+            val all = fetchAvailableModels(key)
+            val excluded = listOf("embedding", "imagen", "veo", "tts", "aqa", "whisper", "audio", "robotics", "computer-use")
+            val filtered = all
+                .filter { id -> id.startsWith("gemini", ignoreCase = true) }
+                .filterNot { id -> excluded.any { tag -> id.contains(tag, ignoreCase = true) } }
+                .sortedWith(
+                    compareBy<String>(
+                        { id ->
+                            when {
+                                id.contains("flash-lite", ignoreCase = true) -> 0
+                                id.contains("flash", ignoreCase = true) -> 1
+                                id.contains("pro", ignoreCase = true) -> 2
+                                else -> 3
+                            }
+                        },
+                        { it }
+                    )
+                )
+            if (filtered.isEmpty()) {
+                Result.failure(IOException("لم تُرجع قائمة النماذج أي نموذج Gemini متاح لهذا المفتاح."))
+            } else {
+                Result.success(filtered)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Result.failure(IOException(friendlyError(error), error))
         }
     }
 
@@ -83,35 +136,65 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
         onPageCompleted: suspend (DocumentPage, Int, Int) -> Unit
     ): List<DocumentPage> {
         val key = apiKeyProvider().trim()
-        if (key.isBlank()) throw IOException("مفتاح Gemini غير محفوظ. افتح الإعدادات وأضف المفتاح.")
+        if (key.isBlank()) throw IOException("مفتاح Gemini المجاني غير محفوظ. افتح الإعدادات وأضف المفتاح من Google AI Studio.")
         val result = pages.toMutableList()
         val pending = pages.filterNot { it.ocrCompleted }
         var completed = pages.count { it.ocrCompleted }
         if (pending.isEmpty()) return result
 
-        // Validate account/location/model/quota with a tiny text-only request
-        // before uploading any document page image.
-        verifyApiReady(key)
+        val model = activeModel()
+        val freeTierMode = freeTierModeProvider()
+        // Use the non-generative catalog check here so Free Tier daily quota (RPD)
+        // is reserved exclusively for real document pages instead of burning a request on preflight.
+        verifyModelAvailable(key, model)
 
-        for (batch in pending.chunked(BATCH_SIZE)) {
-            val input = JSONArray().put(
-                JSONObject().put("type", "text").put("text", ocrPrompt(batch, selectedLanguages))
-            )
-            batch.forEach { page ->
-                val path = sequenceOf(page.enhancedImagePath, page.originalImagePath)
-                    .filterNotNull().firstOrNull { it.isNotBlank() && File(it).isFile }
-                    ?: throw IOException("صورة الصفحة ${page.pageIndex + 1} غير موجودة على الجهاز.")
-                input.put(JSONObject().put("type", "text").put("text", "The next image is page_index=${page.pageIndex}."))
-                input.put(JSONObject().put("type", "image").put("data", imageBase64(File(path))).put("mime_type", "image/jpeg"))
+        val batches = pending.chunked(BATCH_SIZE)
+        for ((batchIndex, batch) in batches.withIndex()) {
+            if (batchIndex > 0 && freeTierMode) {
+                delay(FREE_TIER_BATCH_DELAY_MS)
             }
-            val parsed = parsePages(post(key, input, responseFormat()))
-            val missing = batch.filterNot { parsed.containsKey(it.pageIndex) }
-            if (missing.isNotEmpty()) {
-                throw IOException("لم يُرجع Gemini نتيجة صالحة للصفحة ${missing.first().pageIndex + 1}. الصفحات السابقة محفوظة.")
+            val parsed: Map<Int, List<DocumentBlock>> = try {
+                requestBatch(key, model, batch, selectedLanguages)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (batchError: Exception) {
+                // Stop immediately on quota exhaustion / billing / auth / location errors
+                // instead of wasting extra requests retrying individual pages.
+                if (batch.size == 1 || !isRecoverableBatchParseError(batchError)) throw batchError
+                val recovered = linkedMapOf<Int, List<DocumentBlock>>()
+                for (single in batch) {
+                    if (freeTierMode) delay(FREE_TIER_BATCH_DELAY_MS)
+                    val singleParsed = requestBatch(key, model, listOf(single), selectedLanguages)
+                    val blocks = singleParsed[single.pageIndex]
+                        ?: throw IOException("لم يُرجع Gemini نتيجة صالحة للصفحة ${single.pageIndex + 1}. الصفحات السابقة محفوظة.")
+                    recovered[single.pageIndex] = blocks
+                }
+                recovered
             }
-            batch.forEach { source ->
-                val blocks = parsed[source.pageIndex].orEmpty()
-                val updated = source.copy(
+            // Checkpoint every page returned by Gemini immediately before handling missing pages.
+            val missing = mutableListOf<DocumentPage>()
+            for (source in batch) {
+                if (parsed.containsKey(source.pageIndex)) {
+                    val blocks = parsed[source.pageIndex].orEmpty()
+                    val updated = source.copy(
+                        blocks = blocks,
+                        averageConfidence = if (blocks.isEmpty()) 0f else blocks.map { it.confidence }.average().toFloat(),
+                        ocrCompleted = true
+                    )
+                    val index = result.indexOfFirst { it.pageIndex == updated.pageIndex }
+                    if (index >= 0) result[index] = updated
+                    completed++
+                    onPageCompleted(updated, completed, pages.size)
+                } else {
+                    missing += source
+                }
+            }
+            for (single in missing) {
+                if (freeTierMode) delay(FREE_TIER_BATCH_DELAY_MS)
+                val singleParsed = requestBatch(key, model, listOf(single), selectedLanguages)
+                val blocks = singleParsed[single.pageIndex]
+                    ?: throw IOException("لم يُرجع Gemini نتيجة صالحة للصفحة ${single.pageIndex + 1}. الصفحات السابقة محفوظة.")
+                val updated = single.copy(
                     blocks = blocks,
                     averageConfidence = if (blocks.isEmpty()) 0f else blocks.map { it.confidence }.average().toFloat(),
                     ocrCompleted = true
@@ -123,6 +206,35 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
             }
         }
         return result
+    }
+
+    private fun isRecoverableBatchParseError(error: Exception): Boolean {
+        val httpError = error as? GeminiHttpException ?: error.cause as? GeminiHttpException
+        if (httpError != null) return false
+        val msg = error.message.orEmpty()
+        return msg.contains("JSON", ignoreCase = true) ||
+            msg.contains("لم يُرجع", ignoreCase = true) ||
+            msg.contains("غير مكتملة", ignoreCase = true) ||
+            msg.contains("فارغة", ignoreCase = true)
+    }
+
+    private suspend fun requestBatch(
+        key: String,
+        model: String,
+        batch: List<DocumentPage>,
+        selectedLanguages: List<String>
+    ): Map<Int, List<DocumentBlock>> {
+        val input = JSONArray().put(
+            JSONObject().put("type", "text").put("text", ocrPrompt(batch, selectedLanguages))
+        )
+        batch.forEach { page ->
+            val path = sequenceOf(page.enhancedImagePath, page.originalImagePath)
+                .filterNotNull().firstOrNull { it.isNotBlank() && File(it).isFile }
+                ?: throw IOException("صورة الصفحة ${page.pageIndex + 1} غير موجودة على الجهاز.")
+            input.put(JSONObject().put("type", "text").put("text", "The next image is page_index=${page.pageIndex}."))
+            input.put(JSONObject().put("type", "image").put("data", imageBase64(File(path))).put("mime_type", "image/jpeg"))
+        }
+        return parsePages(post(key, input, responseFormat(), model), model)
     }
 
     override suspend fun extractStructuredBlocks(
@@ -153,7 +265,11 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
             appendLine("SOURCE TEXT:")
             append(request.originalText)
         }
-        val proposed = post(key, JSONArray().put(JSONObject().put("type", "text").put("text", prompt))).trim()
+        val proposed = post(
+            key,
+            JSONArray().put(JSONObject().put("type", "text").put("text", prompt)),
+            model = activeModel()
+        ).trim()
         val safety = QualityEngine.checkSensitivePreservation(request.originalText, proposed, request.protectedTerms)
         return RewriteResult(
             request.originalText, proposed, request.mode, false,
@@ -214,7 +330,7 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
             .put("schema", schema)
     }
 
-    private fun parsePages(raw: String): Map<Int, List<DocumentBlock>> {
+    private fun parsePages(raw: String, model: String): Map<Int, List<DocumentBlock>> {
         val first = raw.indexOf('{')
         val last = raw.lastIndexOf('}')
         if (first < 0 || last < first) throw IOException("استجابة Gemini ليست JSON صالحة.")
@@ -227,13 +343,13 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
             if (pageIndex < 0) continue
             val items = page.optJSONArray("blocks") ?: throw IOException("بنية عناصر الصفحة ${pageIndex + 1} غير مكتملة.")
             output[pageIndex] = buildList {
-                for (j in 0 until items.length()) items.optJSONObject(j)?.let { add(mapBlock(it, j)) }
+                for (j in 0 until items.length()) items.optJSONObject(j)?.let { add(mapBlock(it, j, model)) }
             }
         }
         return output
     }
 
-    private fun mapBlock(j: JSONObject, order: Int): DocumentBlock {
+    private fun mapBlock(j: JSONObject, order: Int, model: String): DocumentBlock {
         val type = when (j.optString("type").lowercase()) {
             "heading_1" -> BlockType.HEADING_1
             "heading_2" -> BlockType.HEADING_2
@@ -285,7 +401,7 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
                 isBold=type in setOf(BlockType.HEADING_1,BlockType.HEADING_2,BlockType.HEADING_3),
                 alignment=BlockAlignment.START, direction=direction
             ),
-            tableData=table, sourceNote="gemini:${DEFAULT_MODEL}", isVerified=false
+            tableData=table, sourceNote="gemini:$model", isVerified=false
         )
     }
 
@@ -307,23 +423,31 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
     }
 
     /**
-     * Full preflight: verify API access and model availability, then perform a
-     * minimal text generation. This catches location, key, permission, model,
-     * and current quota failures before document images are uploaded.
+     * Non-generative availability check used before OCR batches so we never burn
+     * a Free Tier daily request (RPD) before sending real document pages.
      */
-    private suspend fun verifyApiReady(key: String) {
+    private suspend fun verifyModelAvailable(key: String, model: String) {
         val models = fetchAvailableModels(key)
-        if (DEFAULT_MODEL !in models) {
+        if (model !in models) {
             throw IOException(
-                "المفتاح وصل إلى Gemini، لكن النموذج ${DEFAULT_MODEL} غير متاح لهذا المشروع. " +
-                    "لم تُرسل صور الصفحات. اختر نموذجًا متاحًا أو تحقق من صلاحيات المشروع."
+                "المفتاح وصل إلى Gemini، لكن النموذج $model غير متاح لهذا المشروع. " +
+                    "لم تُرسل صور الصفحات. افتح الإعدادات واضغط «جلب النماذج المتاحة لمفتاحي» واختر نموذجًا متاحًا."
             )
         }
+    }
+
+    /**
+     * Full preflight used by the explicit "اختبار المفتاح" button: checks model catalog
+     * and sends one tiny text generation request.
+     */
+    private suspend fun verifyApiReady(key: String, model: String = activeModel()) {
+        verifyModelAvailable(key, model)
         val marker = post(
             key,
             JSONArray().put(
                 JSONObject().put("type", "text").put("text", "Reply with exactly: PAPER_PREFLIGHT_OK")
-            )
+            ),
+            model = model
         )
         if (!marker.contains("PAPER_PREFLIGHT_OK", ignoreCase = true)) {
             throw IOException("وصل الرد من Gemini، لكن فشل التحقق من طلب التوليد التجريبي.")
@@ -369,10 +493,11 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
     private suspend fun post(
         key: String,
         input: JSONArray,
-        format: JSONObject? = null
+        format: JSONObject? = null,
+        model: String = activeModel()
     ): String {
         val body=JSONObject()
-            .put("model", DEFAULT_MODEL)
+            .put("model", model)
             .put("input", input)
             .put("store", false)
         if (format != null) body.put("response_format",format)
@@ -468,7 +593,7 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
 
         val retryable: Boolean = failure.retryable
         val quotaExhausted: Boolean = failure.quotaExhausted
-        val retryDelayMs: Long? = retryAfter?.toLongOrNull()?.coerceIn(1, 30)?.times(1000L)
+        val retryDelayMs: Long? = GeminiApiErrorClassifier.parseRetryDelayMs(retryAfter, body)
 
         fun userMessage(): String = failure.message
     }

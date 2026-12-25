@@ -88,4 +88,13 @@ class DocumentProcessingRetryPolicyTest {
             )
         )
     }
+
+    @Test
+    fun freeTierModelUnavailableIsNotRetriedAutomatically() {
+        assertFalse(
+            DocumentProcessingWorker.isRetryableFailure(
+                "هذا النموذج غير مشمول في النسخة المجانية من Google AI Studio بدون فاتورة (limit: 0)."
+            )
+        )
+    }
 }

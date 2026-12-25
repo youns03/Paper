@@ -156,11 +156,30 @@ class Store:
             row = db.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
         return dict(row) if row else None
 
+    def list_documents(self, limit: int = 100) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(limit, 500))
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM documents ORDER BY created_at DESC LIMIT ?",
+                (safe_limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def save_structure(self, document_id: str, structure: dict[str, Any]) -> None:
         with self.connect() as db:
             db.execute(
                 "UPDATE documents SET structure_json = ? WHERE id = ?",
                 (json.dumps(structure, ensure_ascii=False), document_id),
+            )
+
+    def save_page_override(self, job_id: str, page_index: int, page: dict[str, Any]) -> None:
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO job_pages (job_id, page_index, status, result_json, error, attempt, updated_at) "
+                "VALUES (?, ?, 'completed', ?, NULL, 1, ?) "
+                "ON CONFLICT(job_id, page_index) DO UPDATE SET "
+                "status = 'completed', result_json = excluded.result_json, error = NULL, updated_at = excluded.updated_at",
+                (job_id, page_index, json.dumps(page, ensure_ascii=False), utc_now()),
             )
 
     def create_job(self, document_id: str, requested_languages: list[str] | None = None) -> str:
@@ -261,6 +280,33 @@ class Store:
             ).fetchall()
         return int(row["failed"] or 0), [str(item["error"]) for item in errors]
 
+    def job_page_counts(self, job_id: str) -> dict[str, Any]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT page_index, status FROM job_pages WHERE job_id = ? ORDER BY page_index",
+                (job_id,),
+            ).fetchall()
+        total = len(rows)
+        completed = sum(1 for r in rows if r["status"] == "completed")
+        failed = sum(1 for r in rows if r["status"] == "failed")
+        processing = sum(1 for r in rows if r["status"] == "running")
+        remaining = max(0, total - completed - failed)
+        return {
+            "total_pages": total,
+            "completed_pages": completed,
+            "processing_pages": processing,
+            "failed_pages": failed,
+            "remaining_pages": remaining,
+        }
+
+    def reset_failed_pages_for_retry(self, job_id: str) -> None:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE job_pages SET status = 'queued', error = NULL, updated_at = ? "
+                "WHERE job_id = ? AND status IN ('failed', 'running')",
+                (utc_now(), job_id),
+            )
+
 
     def ensure_job_pages(self, job_id: str, document_id: str) -> None:
         with self.connect() as db:
@@ -347,6 +393,7 @@ class Store:
             result["result"] = json.loads(result.pop("result_json"))
         else:
             result.pop("result_json", None)
+        result.update(self.job_page_counts(job_id))
         return result
 
     def latest_job_for_document(self, document_id: str) -> dict[str, Any] | None:
@@ -357,11 +404,29 @@ class Store:
             ).fetchone()
         return self.get_job(row["id"]) if row else None
 
+    def pause_job(self, job_id: str) -> bool:
+        with self.connect() as db:
+            result = db.execute(
+                "UPDATE jobs SET status = 'paused', stage = 'paused', updated_at = ? "
+                "WHERE id = ? AND status IN ('queued', 'running')",
+                (utc_now(), job_id),
+            )
+        return result.rowcount == 1
+
+    def resume_job(self, job_id: str) -> bool:
+        with self.connect() as db:
+            result = db.execute(
+                "UPDATE jobs SET status = 'queued', stage = 'resumed', error = NULL, updated_at = ? "
+                "WHERE id = ? AND status IN ('paused', 'cancelled')",
+                (utc_now(), job_id),
+            )
+        return result.rowcount == 1
+
     def cancel_job(self, job_id: str) -> bool:
         with self.connect() as db:
             result = db.execute(
                 "UPDATE jobs SET status = 'cancelled', stage = 'cancelled', updated_at = ? "
-                "WHERE id = ? AND status IN ('queued', 'running')",
+                "WHERE id = ? AND status IN ('queued', 'running', 'paused')",
                 (utc_now(), job_id),
             )
         return result.rowcount == 1
@@ -369,7 +434,7 @@ class Store:
     def is_job_cancelled(self, job_id: str) -> bool:
         with self.connect() as db:
             row = db.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
-        return bool(row and row["status"] == "cancelled")
+        return bool(row and row["status"] in {"cancelled", "paused"})
 
     def delete_document(self, document_id: str) -> dict[str, Any] | None:
         # Keep this check and deletion in one write transaction so a worker
@@ -403,8 +468,20 @@ class Store:
         return document
 
 
+def contains_arabic(text: str) -> bool:
+    return any(
+        (0x0600 <= code <= 0x06FF)
+        or (0x0750 <= code <= 0x077F)
+        or (0x08A0 <= code <= 0x08FF)
+        or (0xFB50 <= code <= 0xFDFF)
+        or (0xFE70 <= code <= 0xFEFF)
+        for char in text
+        for code in (ord(char),)
+    )
+
+
 def detect_language(text: str, requested: list[str]) -> str:
-    if any("\u0600" <= char <= "\u06ff" for char in text):
+    if contains_arabic(text):
         return "ar"
     if any(char in "àâçéèêëîïôùûüÿœæÀÂÇÉÈÊËÎÏÔÙÛÜŸŒÆ" for char in text):
         return "fr"
@@ -483,7 +560,7 @@ def table_blocks_from_pdf_page(
 
         x0, top, x1, bottom = (float(value) for value in table.bbox)
         all_text = " ".join(cell for row in rows for cell in row if cell)
-        is_rtl = any("\\u0600" <= char <= "\\u06ff" for char in all_text)
+        is_rtl = contains_arabic(all_text)
         blocks.append(
             {
                 "id": str(uuid.uuid4()),
@@ -669,7 +746,7 @@ def ocr_image(image: Image.Image, page_index: int, requested: list[str]) -> list
                 "text": text,
                 "original_text": text,
                 "language": language,
-                "direction": "rtl" if language == "ar" else "ltr",
+                "direction": detect_direction(text),
                 "confidence": round(confidence, 4),
                 "reading_order": len(blocks),
                 "bbox": [x0 / width, y0 / height, x1 / width, y1 / height],
@@ -722,15 +799,18 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                             text_blocks = extract_digital_pdf_page_blocks(
                                 page, index, width, height, requested_languages
                             )
-                            extracted_characters = sum(
-                                len(block.get("text", "")) for block in text_blocks
+                            non_table_characters = sum(
+                                len(block.get("text", ""))
+                                for block in text_blocks
+                                if block.get("type") != "table"
                             )
-                            extracted_characters += sum(
+                            table_characters = sum(
                                 len(cell)
                                 for block in text_blocks
                                 for row in (block.get("table_data") or {}).get("rows", [])
                                 for cell in row
                             )
+                            extracted_characters = non_table_characters + table_characters
                             has_native_table = any(block["type"] == "table" for block in text_blocks)
                             if extracted_characters < 12 and not has_native_table:
                                 enhanced_path = enhanced_page_images.get(index)
@@ -753,7 +833,7 @@ def analyze_document(store: Store, document_id: str, job_id: str, requested_lang
                             else:
                                 page_source = (
                                     "digital_pdf_table"
-                                    if has_native_table and extracted_characters == 0
+                                    if has_native_table and non_table_characters == 0
                                     else "digital_pdf_text"
                                 )
                             page_result = {
@@ -1102,6 +1182,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             for enhanced_upload in enhanced_pages or []:
                 await enhanced_upload.close()
 
+    @app.get("/documents")
+    def list_documents(limit: int = 100) -> list[dict[str, Any]]:
+        return [public_document(doc) for doc in app.state.store.list_documents(limit)]
+
     @app.get("/documents/{document_id}")
     def get_document(document_id: str) -> dict[str, Any]:
         document = app.state.store.get_document(document_id)
@@ -1115,7 +1199,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         if document is None:
             raise HTTPException(status_code=404, detail="Document not found.")
         latest = app.state.store.latest_job_for_document(document_id)
-        if latest and latest["status"] in {"queued", "running", "completed", "completed_with_errors"}:
+        if latest and latest["status"] in {"queued", "running", "paused", "completed", "completed_with_errors"}:
             return latest
         requested = [part.strip().lower() for part in languages.split(",") if part.strip().lower() in SUPPORTED_OCR_LANGUAGES]
         requested = requested[:3] or ["ara"]
@@ -1134,12 +1218,45 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         job = app.state.store.get_job(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Job not found.")
-        if job["status"] not in {"failed", "completed_with_errors"}:
-            raise HTTPException(status_code=409, detail="Only failed jobs can be retried.")
+        if job["status"] not in {"failed", "completed_with_errors", "paused", "cancelled"}:
+            raise HTTPException(status_code=409, detail="Only failed, paused, or cancelled jobs can be retried.")
         requested = [part.strip().lower() for part in languages.split(",") if part.strip().lower() in SUPPORTED_OCR_LANGUAGES]
         requested = requested[:3] or ["ara"]
         app.state.store.set_job_languages(job_id, requested)
-        app.state.store.update_job(job_id, status="queued", progress=0, stage="queued", error=None, result=None)
+        # Preserve completed page checkpoints; only re-queue incomplete/failed pages.
+        app.state.store.reset_failed_pages_for_retry(job_id)
+        counts = app.state.store.job_page_counts(job_id)
+        total = max(int(counts["total_pages"]), 1)
+        restored_progress = round(int(counts["completed_pages"]) / total, 4)
+        app.state.store.update_job(
+            job_id,
+            status="queued",
+            progress=restored_progress,
+            stage="resumed" if counts["completed_pages"] > 0 else "queued",
+            error=None,
+            result=None,
+        )
+        return app.state.store.get_job(job_id) or job
+
+    @app.post("/jobs/{job_id}/pause", status_code=202)
+    def pause_job(job_id: str) -> dict[str, Any]:
+        job = app.state.store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        if job["status"] not in {"queued", "running"}:
+            raise HTTPException(status_code=409, detail="Only queued or running jobs can be paused.")
+        app.state.store.pause_job(job_id)
+        return app.state.store.get_job(job_id) or job
+
+    @app.post("/jobs/{job_id}/resume", status_code=202)
+    def resume_job(job_id: str) -> dict[str, Any]:
+        job = app.state.store.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        if job["status"] not in {"paused", "cancelled"}:
+            raise HTTPException(status_code=409, detail="Only paused or cancelled jobs can be resumed.")
+        app.state.store.reset_failed_pages_for_retry(job_id)
+        app.state.store.resume_job(job_id)
         return app.state.store.get_job(job_id) or job
 
     @app.post("/jobs/{job_id}/cancel", status_code=202)
@@ -1147,8 +1264,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         job = app.state.store.get_job(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Job not found.")
-        if job["status"] not in {"queued", "running"}:
-            raise HTTPException(status_code=409, detail="Only queued or running jobs can be cancelled.")
+        if job["status"] not in {"queued", "running", "paused"}:
+            raise HTTPException(status_code=409, detail="Only queued, running, or paused jobs can be cancelled.")
         app.state.store.cancel_job(job_id)
         return app.state.store.get_job(job_id) or job
 
@@ -1201,6 +1318,37 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             structure["pages"] = [page for page in structure["pages"] if page is not None]
         return structure
 
+    @app.put("/documents/{document_id}/structure")
+    def update_structure(document_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        document = app.state.store.get_document(document_id)
+        if document is None:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        pages = payload.get("pages")
+        if not isinstance(pages, list):
+            raise HTTPException(status_code=422, detail="Payload must include a 'pages' list.")
+        existing = json.loads(document["structure_json"]) if document["structure_json"] else {}
+        job_id = existing.get("job_id")
+        page_count = int(document["page_count"])
+        for page in pages:
+            if not isinstance(page, dict) or not isinstance(page.get("page_index"), int):
+                raise HTTPException(status_code=422, detail="Each page must include an integer 'page_index'.")
+            idx = page["page_index"]
+            if idx < 0 or idx >= page_count:
+                raise HTTPException(status_code=422, detail=f"Page index {idx} is outside document bounds.")
+            if job_id:
+                app.state.store.save_page_override(job_id, idx, page)
+        updated = {
+            "schema_version": str(payload.get("schema_version") or existing.get("schema_version") or "1.0"),
+            "document_id": document_id,
+            "source_filename": document["filename"],
+            "page_count": page_count,
+            "job_id": job_id,
+            "pages": [] if existing.get("pages_paged") and job_id else pages,
+            "pages_paged": bool(existing.get("pages_paged") and job_id),
+        }
+        app.state.store.save_structure(document_id, updated)
+        return updated
+
     @app.delete("/documents/{document_id}", status_code=204)
     def delete_document(document_id: str) -> Response:
         try:
@@ -1219,13 +1367,17 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     # remain available so existing builds do not break during migration.
     versioned_routes = [
         ("/v1/session", session, ["GET"], 200),
+        ("/v1/documents", list_documents, ["GET"], 200),
         ("/v1/documents", upload_document, ["POST"], 201),
         ("/v1/documents/{document_id}", get_document, ["GET"], 200),
         ("/v1/documents/{document_id}/analysis-jobs", analyze, ["POST"], 202),
         ("/v1/jobs/{job_id}", get_job, ["GET"], 200),
         ("/v1/jobs/{job_id}/retry", retry_job, ["POST"], 202),
+        ("/v1/jobs/{job_id}/pause", pause_job, ["POST"], 202),
+        ("/v1/jobs/{job_id}/resume", resume_job, ["POST"], 202),
         ("/v1/jobs/{job_id}/cancel", cancel_job, ["POST"], 202),
         ("/v1/documents/{document_id}/structure", get_structure, ["GET"], 200),
+        ("/v1/documents/{document_id}/structure", update_structure, ["PUT"], 200),
         ("/v1/documents/{document_id}/structure/manifest", get_structure_manifest, ["GET"], 200),
         ("/v1/documents/{document_id}/pages/{page_index}", get_structure_page, ["GET"], 200),
         ("/v1/documents/{document_id}", delete_document, ["DELETE"], 204),

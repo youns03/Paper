@@ -935,14 +935,21 @@ private fun InspectorContent(
                 Text("${strings.inspector} — ${strings.blockTypeName(BlockType.TABLE)}")
             }
         } else {
-            OutlinedTextField(
-                value = block.text,
-                onValueChange = { txt -> onUpdate { it.copy(text = txt) } },
-                label = { Text(strings.editorTitle) },
-                minLines = 3,
-                maxLines = 8,
-                modifier = Modifier.fillMaxWidth().testTag("inspector_text_input")
-            )
+            val editorDir = when (block.style.direction) {
+                TextDirection.RTL -> LayoutDirection.Rtl
+                TextDirection.LTR -> LayoutDirection.Ltr
+                TextDirection.AUTO -> LocalLayoutDirection.current
+            }
+            CompositionLocalProvider(LocalLayoutDirection provides editorDir) {
+                OutlinedTextField(
+                    value = block.text,
+                    onValueChange = { txt -> onUpdate { it.copy(text = txt) } },
+                    label = { Text(strings.editorTitle) },
+                    minLines = 3,
+                    maxLines = 8,
+                    modifier = Modifier.fillMaxWidth().testTag("inspector_text_input")
+                )
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = onOpenAiRewrite,

@@ -57,6 +57,10 @@ class DocumentProcessingWorker(
                 "invalid api key",
                 "permission denied",
                 "daily quota",
+                "غير مشمول في النسخة المجانية",
+                "بدون فاتورة",
+                "limit: 0",
+                "تتجدد الحصة يوميًا",
                 "أهلية الموقع",
                 "user location is not supported",
                 "failed_precondition"
@@ -100,7 +104,11 @@ class DocumentProcessingWorker(
 
         val database = AppDatabase.getInstance(applicationContext)
         val preferences = UserPreferencesRepository(applicationContext).prefsFlow.first()
-        val aiRepository = GeminiDocumentAiRepository { preferences.geminiApiKey }
+        val aiRepository = GeminiDocumentAiRepository(
+            apiKeyProvider = { preferences.geminiApiKey },
+            modelProvider = { preferences.geminiModel },
+            freeTierModeProvider = { preferences.geminiFreeTierMode }
+        )
         val repository = ProjectRepository(applicationContext, database.projectDao(), aiRepository)
         var document: ProjectDocument = repository.loadDocument(projectId)
             ?: return Result.failure(workDataOf(KEY_ERROR to "تعذّر العثور على نسخة المشروع المحفوظة."))
@@ -162,8 +170,7 @@ class DocumentProcessingWorker(
                 stages = latest.stages.map { stage ->
                     if (stage.id == failedStageId) stage.copy(
                         status = StageStatus.FAILED,
-                        progress = 1f,
-                        message = "توقفت المعالجة. يمكنك استئنافها من هذه المرحلة.",
+                        message = "توقفت المعالجة. يمكنك استئنافها من هذه المرحلة دون فقدان الصفحات المكتملة.",
                         errorDetail = message
                     ) else stage
                 }
@@ -197,7 +204,7 @@ class DocumentProcessingWorker(
 
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle("Paper")
+            .setContentTitle("ورق ستوديو")
             .setContentText("جارٍ معالجة المستند وحفظ التقدم على الجهاز…")
             .setOngoing(true)
             .setOnlyAlertOnce(true)

@@ -59,6 +59,8 @@ fun PipelineScreen(
     document: ProjectDocument,
     isProcessing: Boolean,
     onRetryStage: (StageId) -> Unit,
+    onCancel: () -> Unit = {},
+    onResume: () -> Unit = {},
     onOpenEditor: () -> Unit,
     onOpenCompare: () -> Unit,
     onBack: () -> Unit
@@ -67,6 +69,11 @@ fun PipelineScreen(
     val allDone = !isProcessing && document.stages.all {
         it.status == StageStatus.COMPLETED || it.status == StageStatus.SKIPPED
     }
+    val hasFailed = document.stages.any { it.status == StageStatus.FAILED }
+    val canResume = !isProcessing && !allDone && !hasFailed
+    val totalPages = document.pages.size.coerceAtLeast(document.metadata.pageCount)
+    val completedPages = document.pages.count { it.ocrCompleted }
+    val remainingPages = (totalPages - completedPages).coerceAtLeast(0)
     val firstPage = document.pages.firstOrNull()
     val overallProgress = if (document.stages.isEmpty()) 0f
     else document.stages.map { it.progress }.average().toFloat()
@@ -130,6 +137,39 @@ fun PipelineScreen(
                                     .fillMaxWidth()
                                     .height(8.dp)
                             )
+                            if (totalPages > 0) {
+                                Text(
+                                    text = "الصفحات: $completedPages مكتملة • $remainingPages متبقية من $totalPages",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (isProcessing) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    TextButton(
+                                        onClick = onCancel,
+                                        modifier = Modifier.testTag("pipeline_cancel_button")
+                                    ) {
+                                        Text("إيقاف مؤقت", color = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                            } else if (canResume) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    Button(
+                                        onClick = onResume,
+                                        modifier = Modifier.testTag("pipeline_resume_button"),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Text("استئناف من آخر صفحة محفوظة")
+                                    }
+                                }
+                            }
                         }
                     }
                 }

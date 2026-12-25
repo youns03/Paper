@@ -3,6 +3,7 @@ package com.example.core.prefs
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -80,7 +81,11 @@ data class UserPrefs(
     /** Decrypted in memory only; encrypted with Android Keystore at rest. */
     val backendApiToken: String = "",
     /** Gemini key decrypted only in app memory; encrypted at rest using Android Keystore. */
-    val geminiApiKey: String = ""
+    val geminiApiKey: String = "",
+    /** User-selectable Gemini model ID used for OCR and rewrite calls. */
+    val geminiModel: String = com.example.data.ai.GeminiDocumentAiRepository.DEFAULT_MODEL,
+    /** Official Google AI Studio Free Tier pacing mode (no billing): spaces out OCR batches to protect RPM/RPD. */
+    val geminiFreeTierMode: Boolean = true
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -92,6 +97,8 @@ class UserPreferencesRepository(private val context: Context) {
         val BACKEND_BASE_URL = stringPreferencesKey("backend_base_url")
         val BACKEND_API_TOKEN = stringPreferencesKey("backend_api_token_encrypted")
         val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key_encrypted")
+        val GEMINI_MODEL = stringPreferencesKey("gemini_model_id")
+        val GEMINI_FREE_TIER_MODE = booleanPreferencesKey("gemini_free_tier_mode")
     }
 
     val prefsFlow: Flow<UserPrefs> = context.dataStore.data.map { p ->
@@ -110,7 +117,10 @@ class UserPreferencesRepository(private val context: Context) {
                 ?.let { normalizeBackendBaseUrl(it) }
                 ?: DEFAULT_BACKEND_BASE_URL,
             backendApiToken = BackendTokenCipher.decrypt(p[Keys.BACKEND_API_TOKEN]),
-            geminiApiKey = BackendTokenCipher.decrypt(p[Keys.GEMINI_API_KEY])
+            geminiApiKey = BackendTokenCipher.decrypt(p[Keys.GEMINI_API_KEY]),
+            geminiModel = p[Keys.GEMINI_MODEL]?.trim()?.ifBlank { null }
+                ?: com.example.data.ai.GeminiDocumentAiRepository.DEFAULT_MODEL,
+            geminiFreeTierMode = p[Keys.GEMINI_FREE_TIER_MODE] ?: true
         )
     }
 
@@ -161,5 +171,21 @@ class UserPreferencesRepository(private val context: Context) {
                 else preferences[Keys.GEMINI_API_KEY] = BackendTokenCipher.encrypt(rawKey.trim())
             }
         }.isSuccess
+    }
+
+    /** Stores the selected Gemini model ID (resets to default when blank). */
+    suspend fun setGeminiModel(rawModel: String) {
+        val cleaned = rawModel.trim().removePrefix("models/")
+            .ifBlank { com.example.data.ai.GeminiDocumentAiRepository.DEFAULT_MODEL }
+        context.dataStore.edit { preferences ->
+            preferences[Keys.GEMINI_MODEL] = cleaned
+        }
+    }
+
+    /** Enables or disables Google AI Studio Free Tier request pacing (enabled by default). */
+    suspend fun setGeminiFreeTierMode(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[Keys.GEMINI_FREE_TIER_MODE] = enabled
+        }
     }
 }

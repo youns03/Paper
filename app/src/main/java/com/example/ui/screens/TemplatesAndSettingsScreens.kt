@@ -29,9 +29,13 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -155,11 +159,18 @@ fun SettingsScreen(
     strings: AppStrings,
     prefs: UserPrefs,
     isLiveAiConnected: Boolean,
+    storageUsageBytes: Long = 0L,
     onLanguageChange: (AppLanguage) -> Unit,
     onThemeChange: (ThemePreference) -> Unit,
     onDefaultModeChange: (ReconstructionMode) -> Unit,
     onGeminiApiKeyChange: suspend (String) -> Boolean = { false },
-    onTestGeminiConnection: suspend (String) -> GeminiConnectionResult = {
+    onGeminiModelChange: (String) -> Unit = {},
+    onGeminiFreeTierModeChange: (Boolean) -> Unit = {},
+    onLoadGeminiModels: suspend (String) -> Result<List<String>> = {
+        Result.failure(IllegalStateException("تعذّر جلب قائمة النماذج."))
+    },
+    onClearExportCache: () -> Unit = {},
+    onTestGeminiConnection: suspend (String, String?) -> GeminiConnectionResult = { _, _ ->
         GeminiConnectionResult(false, "تعذّر اختبار اتصال Gemini.")
     },
     modifier: Modifier = Modifier
@@ -172,7 +183,7 @@ fun SettingsScreen(
         TechAuditRow("Room & DataStore", "Local projects, versions & prefs", "Apache-2.0", "مجاني"),
         TechAuditRow("Moshi", "Structured document JSON model", "Apache-2.0", "مجاني"),
         TechAuditRow("IBM Plex / Cairo / Amiri Fonts", "Bundled Arabic & Latin typography", "SIL OFL 1.1", "مجاني"),
-        TechAuditRow("OkHttp + Gemini Developer API", "Direct multimodal Arabic OCR and AI writing", "Apache-2.0 (client); Google API terms", "حصة مجانية حسب الحساب")
+        TechAuditRow("OkHttp + Gemini Developer API", "النسخة المجانية الرسمية من Google AI Studio (بدون فاتورة)", "Apache-2.0 (client); Google Free Tier terms", "مجاني بحدود")
     )
 
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -192,7 +203,12 @@ fun SettingsScreen(
             item {
                 GeminiApiSettingsCard(
                     currentApiKey = prefs.geminiApiKey,
+                    currentModel = prefs.geminiModel,
+                    freeTierMode = prefs.geminiFreeTierMode,
                     onSave = onGeminiApiKeyChange,
+                    onModelChange = onGeminiModelChange,
+                    onFreeTierModeChange = onGeminiFreeTierModeChange,
+                    onLoadModels = onLoadGeminiModels,
                     onTest = onTestGeminiConnection
                 )
             }
@@ -240,7 +256,34 @@ fun SettingsScreen(
             item {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("التخزين المحلي", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+                            Text(
+                                "المشاريع وملفات التصدير: ${com.example.ui.components.formatFileSize(storageUsageBytes)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        OutlinedButton(onClick = onClearExportCache) {
+                            Text("تنظيف المؤقت")
+                        }
+                    }
+                }
+            }
+
+            item {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
                 ) {
                     Row(
@@ -299,41 +342,89 @@ fun SettingsScreen(
 }
 
 /**
- * Direct Gemini API settings. Test the entered key with a real request, then
- * store it encrypted locally using Android Keystore.
+ * Official Google AI Studio Free Tier (no billing) settings.
+ * Each user supplies their own free key, stored encrypted locally with Android Keystore.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun GeminiApiSettingsCard(
     currentApiKey: String,
+    currentModel: String,
+    freeTierMode: Boolean,
     onSave: suspend (String) -> Boolean,
-    onTest: suspend (String) -> GeminiConnectionResult
+    onModelChange: (String) -> Unit,
+    onFreeTierModeChange: (Boolean) -> Unit,
+    onLoadModels: suspend (String) -> Result<List<String>>,
+    onTest: suspend (String, String?) -> GeminiConnectionResult
 ) {
     val scope = rememberCoroutineScope()
     var keyText by remember(currentApiKey) { mutableStateOf(currentApiKey) }
+    var modelText by remember(currentModel) { mutableStateOf(currentModel) }
+    var availableModels by remember { mutableStateOf(GeminiDocumentAiRepository.SUPPORTED_MODELS) }
     var showKey by remember { mutableStateOf(false) }
     var isTesting by remember { mutableStateOf(false) }
+    var isLoadingModels by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<GeminiConnectionResult?>(null) }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Gemini API — معالجة مباشرة", style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.primary)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    "Gemini — Google AI Studio",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.secondaryContainer
+                ) {
+                    Text(
+                        text = "النسخة المجانية الرسمية • بدون فاتورة",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
             Text(
-                "أدخل مفتاحًا من Google AI Studio. يتصل التطبيق مباشرةً بـ Gemini عبر HTTPS؛ لا تحتاج إلى عنوان خادم Paper أو تشغيل FastAPI أو رمز Backend منفصل. تُرسل صور الصفحات والنصوص التي تختار معالجتها إلى Google.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                "يعتمد التطبيق رسميًا على مفتاح Gemini المجاني من Google AI Studio دون ربط بطاقة أو تفعيل الفوترة. " +
+                    "يتصل التطبيق مباشرةً بـ Google عبر HTTPS، ولا يُضمَّن أي مفتاح داخل التطبيق أو الخادم.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Text("إنشاء المفتاح: aistudio.google.com/app/apikey",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+            ) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "خطوات الحصول على المفتاح المجاني:",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        "1. افتح aistudio.google.com/app/apikey وسجّل بحساب Google.\n" +
+                            "2. أنشئ مفتاح API جديدًا دون ربط حساب فوترة.\n" +
+                            "3. الصق المفتاح أدناه ثم اضغط «حفظ المفتاح» و«اختبار المفتاح».",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
             OutlinedTextField(
                 value = keyText,
                 onValueChange = { keyText = it; result = null },
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("Gemini API key") },
+                label = { Text("مفتاح Gemini المجاني (Google AI Studio)") },
                 singleLine = true,
                 visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
@@ -345,14 +436,105 @@ private fun GeminiApiSettingsCard(
                     }
                 }
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "نموذج Gemini",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                OutlinedButton(
+                    onClick = {
+                        isLoadingModels = true
+                        result = null
+                        scope.launch {
+                            val loaded = onLoadModels(keyText.trim())
+                            loaded.onSuccess { list ->
+                                availableModels = list
+                                if (modelText !in list) {
+                                    val recommended = list.first()
+                                    modelText = recommended
+                                    onModelChange(recommended)
+                                }
+                                result = GeminiConnectionResult(
+                                    true,
+                                    "تم جلب ${list.size} نموذجًا متاحًا لمفتاحك دون استهلاك حصة التوليد اليومية."
+                                )
+                            }.onFailure { err ->
+                                result = GeminiConnectionResult(
+                                    false,
+                                    err.message ?: "تعذّر جلب قائمة النماذج."
+                                )
+                            }
+                            isLoadingModels = false
+                        }
+                    },
+                    enabled = keyText.isNotBlank() && !isLoadingModels
+                ) {
+                    Text(if (isLoadingModels) "جارٍ الجلب…" else "جلب النماذج المتاحة")
+                }
+            }
+            androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(availableModels) { modelId ->
+                    FilterChip(
+                        selected = modelText == modelId,
+                        onClick = {
+                            modelText = modelId
+                            onModelChange(modelId)
+                            result = null
+                        },
+                        label = { Text(modelId) }
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = modelText,
+                onValueChange = {
+                    modelText = it
+                    onModelChange(it)
+                    result = null
+                },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("معرّف النموذج (يمكن تعديله)") },
+                singleLine = true
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        "وضع الحصة المجانية (تنظيم الطلبات)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        "يرسل صفحتين بكل طلب مع فاصل زمني هادئ (4.5 ثانية) لتقليل أخطاء الحد (429 RPM/RPD). تُستخرج النصوص الرقمية محليًا دون استهلاك أي حصة.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = freeTierMode,
+                    onCheckedChange = onFreeTierModeChange
+                )
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Button(
                     onClick = {
                         scope.launch {
                             val saved = onSave(keyText.trim())
                             result = GeminiConnectionResult(
                                 saved,
-                                if (saved) "تم حفظ مفتاح Gemini مشفرًا على هذا الجهاز." else "تعذّر حفظ المفتاح."
+                                if (saved) "تم حفظ مفتاح Gemini المجاني مشفرًا على هذا الجهاز." else "تعذّر حفظ المفتاح."
                             )
                         }
                     },
@@ -363,7 +545,7 @@ private fun GeminiApiSettingsCard(
                         isTesting = true
                         result = null
                         scope.launch {
-                            result = runCatching { onTest(keyText.trim()) }
+                            result = runCatching { onTest(keyText.trim(), modelText.trim().ifBlank { null }) }
                                 .getOrElse { GeminiConnectionResult(false, it.message ?: "فشل اختبار Gemini.") }
                             isTesting = false
                         }
@@ -386,20 +568,20 @@ private fun GeminiApiSettingsCard(
                 }
             }
             Text(
-                "النموذج الافتراضي: ${GeminiDocumentAiRepository.DEFAULT_MODEL}. تُعالج الصفحات على دفعات صغيرة وتُحفظ كل صفحة مكتملة محليًا. الحصة المجانية وحدود الطلبات يحددها حساب Google وقد تختلف أو تنفد.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                "ملاحظة الخطة المجانية والخصوصية: تتجدد الحصة اليومية (RPD) منتصف الليل بتوقيت المحيط الهادئ. " +
+                    "حسب شروط Google للنسخة المجانية، قد تُراجع المدخلات أو تُستخدم لتحسين الخدمات؛ لذا تجنّب رفع مستندات سرية للغاية بمفتاح مجاني.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
-                "يقدّم التطبيق اتصال IPv4 إلى Gemini عندما يتوفر، ويحتفظ بعناوين IPv6 كخيار احتياطي أو عند استخدام شبكة IPv6 فقط.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                "المفتاح مشفر في التخزين المحلي بمفتاح Android Keystore، لكنه يظل سرًا على جهازك وليس مناسبًا لمشاركته مع الآخرين. لا ترسله لأي شخص.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                "المفتاح مشفر محليًا عبر Android Keystore، لكن التشفير المحلي لا يضمن حماية مطلقة على جهاز مخترق أو بصلاحيات روت.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             result?.let { status ->
                 Text(
-                    status.message, style = MaterialTheme.typography.bodySmall,
+                    status.message,
+                    style = MaterialTheme.typography.bodySmall,
                     color = if (status.success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
                 )
             }

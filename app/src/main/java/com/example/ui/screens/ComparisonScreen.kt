@@ -101,11 +101,13 @@ fun ComparisonScreen(
                     }
                 }
 
-                // Page switcher
+                // Horizontally scrollable page switcher for long PDFs (100-200+ pages)
                 if (document.pages.size > 1) {
                     item {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            document.pages.forEachIndexed { idx, _ ->
+                        androidx.compose.foundation.lazy.LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(document.pages.size) { idx ->
                                 FilterChip(
                                     selected = idx == activePageIndex,
                                     onClick = { onSelectPage(idx) },

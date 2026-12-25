@@ -212,18 +212,71 @@ class ProjectRepository(
         )
     }
 
+    /**
+     * Persists a version snapshot as a private JSON file under projects/<id>/versions/
+     * so long 100-200+ page documents never hit SQLite's CursorWindow row size limit.
+     * Existing inline JSON rows in older databases remain supported via [loadVersionDocument].
+     */
     suspend fun saveVersionSnapshot(document: ProjectDocument, label: String) =
         withContext(Dispatchers.IO) {
+            val versionId = UUID.randomUUID().toString()
+            val versionsDir = File(context.filesDir, "projects/${document.id}/versions").apply { mkdirs() }
+            val snapshotFile = File(versionsDir, "$versionId.json")
+            snapshotFile.writeText(docAdapter.toJson(document), Charsets.UTF_8)
             dao.insertVersion(
                 VersionEntity(
-                    id = UUID.randomUUID().toString(),
+                    id = versionId,
                     projectId = document.id,
                     label = label,
                     createdAt = System.currentTimeMillis(),
-                    snapshotJson = docAdapter.toJson(document)
+                    snapshotJson = "$VERSION_FILE_PREFIX${snapshotFile.absolutePath}"
                 )
             )
         }
+
+    suspend fun loadVersionDocument(version: DocumentVersion): ProjectDocument? =
+        withContext(Dispatchers.IO) {
+            val raw = if (version.snapshotJson.startsWith(VERSION_FILE_PREFIX)) {
+                val path = version.snapshotJson.removePrefix(VERSION_FILE_PREFIX)
+                val file = File(path)
+                if (!file.isFile) return@withContext null
+                runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return@withContext null
+            } else {
+                version.snapshotJson
+            }
+            fromJson(raw)
+        }
+
+    /**
+     * Lightweight single-page persistence for editor updates so modifying one block
+     * on a long PDF never rewrites every other page row in Room.
+     */
+    suspend fun savePageEdit(document: ProjectDocument, pageIndex: Int, status: String = "READY") =
+        withContext(Dispatchers.IO) {
+            val page = document.pages.firstOrNull { it.pageIndex == pageIndex }
+                ?: document.pages.getOrNull(pageIndex)
+            if (page == null) {
+                saveDocument(document, status)
+                return@withContext
+            }
+            savePageCheckpoint(document, page, status)
+        }
+
+    suspend fun getStorageUsageBytes(): Long = withContext(Dispatchers.IO) {
+        fun dirSize(dir: File): Long {
+            if (!dir.exists()) return 0L
+            return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        }
+        dirSize(File(context.filesDir, "projects")) + dirSize(File(context.filesDir, "exports"))
+    }
+
+    suspend fun clearExportCache(): Long = withContext(Dispatchers.IO) {
+        val exportsDir = File(context.filesDir, "exports")
+        if (!exportsDir.exists()) return@withContext 0L
+        val freed = exportsDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        exportsDir.deleteRecursively()
+        freed
+    }
 
     suspend fun renameProject(projectId: String, newTitle: String) = withContext(Dispatchers.IO) {
         val doc = loadDocument(projectId) ?: return@withContext
@@ -250,6 +303,10 @@ class ProjectRepository(
         dao.deleteProjectData(projectId)
         val dir = File(context.filesDir, "projects/$projectId")
         if (dir.exists()) dir.deleteRecursively()
+    }
+
+    companion object {
+        const val VERSION_FILE_PREFIX = "file:"
     }
 
     /**

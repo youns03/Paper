@@ -99,6 +99,7 @@ private fun WaraqStudioApp(vm: WaraqViewModel = viewModel()) {
     val exportResult by vm.exportResult.collectAsStateWithLifecycle()
     val isExporting by vm.isExporting.collectAsStateWithLifecycle()
     val bannerMessage by vm.bannerMessage.collectAsStateWithLifecycle()
+    val storageUsageBytes by vm.storageUsageBytes.collectAsStateWithLifecycle()
 
     val strings = remember(prefs.language) { stringsFor(prefs.language) }
     val layoutDir = if (prefs.language.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
@@ -193,6 +194,8 @@ private fun WaraqStudioApp(vm: WaraqViewModel = viewModel()) {
                                 document = doc,
                                 isProcessing = isProcessing,
                                 onRetryStage = vm::retryPipelineFrom,
+                                onCancel = vm::cancelProcessing,
+                                onResume = vm::resumeProcessing,
                                 onOpenEditor = { vm.navigateTo(AppScreen.Editor) },
                                 onOpenCompare = { vm.navigateTo(AppScreen.Compare) },
                                 onBack = { vm.navigateTo(AppScreen.Home, clearStack = true) }
@@ -315,6 +318,7 @@ private fun WaraqStudioApp(vm: WaraqViewModel = viewModel()) {
                                             onImportImages = { imagesPicker.launch(arrayOf("image/png", "image/jpeg", "image/webp")) },
                                             onTrySample = { vm.launchSampleArabicProject() },
                                             onOpenProject = { vm.openProject(it, AppScreen.Editor) },
+                                            onOpenPipeline = { vm.openProject(it, AppScreen.Pipeline) },
                                             onCompareProject = { vm.openProject(it, AppScreen.Compare) },
                                             onRenameProject = vm::renameProject,
                                             onDuplicateProject = vm::duplicateProject,
@@ -330,6 +334,7 @@ private fun WaraqStudioApp(vm: WaraqViewModel = viewModel()) {
                                             onImportImages = { imagesPicker.launch(arrayOf("image/png", "image/jpeg", "image/webp")) },
                                             onTrySample = { vm.launchSampleArabicProject() },
                                             onOpenProject = { vm.openProject(it, AppScreen.Editor) },
+                                            onOpenPipeline = { vm.openProject(it, AppScreen.Pipeline) },
                                             onCompareProject = { vm.openProject(it, AppScreen.Compare) },
                                             onRenameProject = vm::renameProject,
                                             onDuplicateProject = vm::duplicateProject,
@@ -346,11 +351,16 @@ private fun WaraqStudioApp(vm: WaraqViewModel = viewModel()) {
                                             strings = strings,
                                             prefs = prefs,
                                             isLiveAiConnected = vm.isLiveAiConnected,
+                                            storageUsageBytes = storageUsageBytes,
                                             onLanguageChange = vm::setLanguage,
                                             onThemeChange = vm::setTheme,
                                             onDefaultModeChange = vm::setDefaultMode,
                                             onGeminiApiKeyChange = { key -> vm.setGeminiApiKey(key) },
-                                            onTestGeminiConnection = { key -> vm.testGeminiConnection(key) }
+                                            onGeminiModelChange = vm::setGeminiModel,
+                                            onGeminiFreeTierModeChange = vm::setGeminiFreeTierMode,
+                                            onLoadGeminiModels = { key -> vm.loadAvailableGeminiModels(key) },
+                                            onClearExportCache = vm::clearExportCache,
+                                            onTestGeminiConnection = { key, model -> vm.testGeminiConnection(key, model) }
                                         )
 
                                         else -> Unit

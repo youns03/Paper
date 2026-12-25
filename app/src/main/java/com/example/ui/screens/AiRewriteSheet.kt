@@ -148,36 +148,57 @@ fun AiRewriteSheet(
                 }
             }
 
-            // Side-by-side comparison once generated
+            // Side-by-side comparison once generated, with editable proposal
             result?.let { res ->
-                val isSafe = res.safetyCheck.isSafe
+                var editableSuggestion by remember(res.suggestedText) { mutableStateOf(res.suggestedText) }
+                val safety = res.safetyCheck
+                val isSafe = safety.isSafe
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(10.dp),
                     color = if (isSafe) StudioSuccessContainer else StudioWarningContainer
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier.padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Icon(
-                            imageVector = if (isSafe) Icons.Outlined.CheckCircle else Icons.Outlined.WarningAmber,
-                            contentDescription = null,
-                            tint = if (isSafe) StudioSuccess else StudioWarning,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = if (isSafe) strings.sensitiveSafe else strings.sensitiveWarning,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (isSafe) StudioSuccess else StudioWarning
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isSafe) Icons.Outlined.CheckCircle else Icons.Outlined.WarningAmber,
+                                contentDescription = null,
+                                tint = if (isSafe) StudioSuccess else StudioWarning,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = if (isSafe) strings.sensitiveSafe else strings.sensitiveWarning,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (isSafe) StudioSuccess else StudioWarning
+                            )
+                        }
+                        if (!isSafe) {
+                            val details = buildList {
+                                if (safety.missingNumbers.isNotEmpty()) add("أرقام: ${safety.missingNumbers.joinToString("، ")}")
+                                if (safety.missingDates.isNotEmpty()) add("تواريخ: ${safety.missingDates.joinToString("، ")}")
+                                if (safety.missingAmounts.isNotEmpty()) add("مبالغ: ${safety.missingAmounts.joinToString("، ")}")
+                                if (safety.missingProtectedTerms.isNotEmpty()) add("مصطلحات: ${safety.missingProtectedTerms.joinToString("، ")}")
+                            }.joinToString(" • ")
+                            if (details.isNotBlank()) {
+                                Text(
+                                    text = details,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StudioWarning
+                                )
+                            }
+                        }
                     }
                 }
 
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
                 ) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -185,25 +206,23 @@ fun AiRewriteSheet(
                         Text(res.originalText, style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f))
-                ) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(strings.suggestedTextLabel, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                        Text(res.suggestedText, style = MaterialTheme.typography.bodySmall)
-                    }
-                }
+                OutlinedTextField(
+                    value = editableSuggestion,
+                    onValueChange = { editableSuggestion = it },
+                    label = { Text(strings.suggestedTextLabel) },
+                    minLines = 3,
+                    maxLines = 8,
+                    modifier = Modifier.fillMaxWidth()
+                )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
+                    OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f).height(48.dp)) {
                         Text(strings.rejectChange)
                     }
                     Button(
-                        onClick = { onAccept(res.suggestedText) },
-                        modifier = Modifier.weight(1f)
+                        onClick = { onAccept(editableSuggestion) },
+                        enabled = editableSuggestion.isNotBlank(),
+                        modifier = Modifier.weight(1f).height(48.dp)
                     ) {
                         Text(strings.acceptChange)
                     }

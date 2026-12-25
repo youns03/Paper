@@ -82,8 +82,14 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     private val db = AppDatabase.getInstance(application)
     @Volatile
     private var currentGeminiApiKey: String = ""
+    @Volatile
+    private var currentGeminiModel: String = GeminiDocumentAiRepository.DEFAULT_MODEL
+    @Volatile
+    private var currentGeminiFreeTierMode: Boolean = true
     private val aiRepo = GeminiDocumentAiRepository(
-        apiKeyProvider = { currentGeminiApiKey }
+        apiKeyProvider = { currentGeminiApiKey },
+        modelProvider = { currentGeminiModel },
+        freeTierModeProvider = { currentGeminiFreeTierMode }
     )
     private val repo = ProjectRepository(application, db.projectDao(), aiRepo)
 
@@ -96,12 +102,18 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         UserPrefs()
     )
 
+    private val _storageUsageBytes = MutableStateFlow(0L)
+    val storageUsageBytes: StateFlow<Long> = _storageUsageBytes.asStateFlow()
+
     init {
         viewModelScope.launch {
             prefsRepo.prefsFlow.collect { prefs ->
                 currentGeminiApiKey = prefs.geminiApiKey
+                currentGeminiModel = prefs.geminiModel
+                currentGeminiFreeTierMode = prefs.geminiFreeTierMode
             }
         }
+        refreshStorageUsage()
     }
 
     val projects: StateFlow<List<ProjectSummary>> = repo.projectSummaries.stateIn(
@@ -211,9 +223,45 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         return saved
     }
 
-    /** Tests the exact key currently entered in Settings with a real Gemini request. */
-    suspend fun testGeminiConnection(candidateKey: String): GeminiConnectionResult =
-        aiRepo.testConnection(candidateKey)
+    fun setGeminiModel(model: String) {
+        val cleaned = model.trim().removePrefix("models/")
+            .ifBlank { GeminiDocumentAiRepository.DEFAULT_MODEL }
+        currentGeminiModel = cleaned
+        viewModelScope.launch { prefsRepo.setGeminiModel(cleaned) }
+    }
+
+    fun setGeminiFreeTierMode(enabled: Boolean) {
+        currentGeminiFreeTierMode = enabled
+        viewModelScope.launch { prefsRepo.setGeminiFreeTierMode(enabled) }
+    }
+
+    /** Zero-quota catalog lookup of Gemini models available to the user's Free Tier key. */
+    suspend fun loadAvailableGeminiModels(candidateKey: String): Result<List<String>> =
+        aiRepo.loadAvailableModels(candidateKey)
+
+    /** Tests the exact key and model currently entered in Settings with a real Gemini request. */
+    suspend fun testGeminiConnection(
+        candidateKey: String,
+        candidateModel: String? = null
+    ): GeminiConnectionResult = aiRepo.testConnection(candidateKey, candidateModel ?: currentGeminiModel)
+
+    fun refreshStorageUsage() {
+        viewModelScope.launch {
+            _storageUsageBytes.value = runCatching { repo.getStorageUsageBytes() }.getOrDefault(0L)
+        }
+    }
+
+    fun clearExportCache() {
+        viewModelScope.launch {
+            val freed = runCatching { repo.clearExportCache() }.getOrDefault(0L)
+            refreshStorageUsage()
+            _bannerMessage.value = if (freed > 0L) {
+                "تم تنظيف ملفات التصدير المؤقتة."
+            } else {
+                "لا توجد ملفات تصدير مؤقتة للتنظيف."
+            }
+        }
+    }
 
     fun onPdfPicked(uri: Uri) {
         viewModelScope.launch {
@@ -307,6 +355,41 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         if (_isProcessing.value) return
         val doc = _activeDocument.value ?: return
         executePipeline(doc, _lastIsBuiltInSample.value, stageId, forceStartStage = true)
+    }
+
+    fun cancelProcessing() {
+        val doc = _activeDocument.value ?: return
+        WorkManager.getInstance(getApplication()).cancelUniqueWork(
+            DocumentProcessingWorker.uniqueWorkName(doc.id)
+        )
+        _isProcessing.value = false
+        viewModelScope.launch {
+            val paused = doc.copy(
+                stages = doc.stages.map { state ->
+                    if (state.status == com.example.domain.model.StageStatus.RUNNING) {
+                        state.copy(
+                            status = com.example.domain.model.StageStatus.PENDING,
+                            message = "تم الإيقاف المؤقت. يمكنك الاستئناف من آخر صفحة محفوظة."
+                        )
+                    } else state
+                }
+            )
+            _activeDocument.value = paused
+            repo.saveDocument(paused, status = "PAUSED")
+        }
+        _bannerMessage.value = "تم إيقاف المعالجة مع حفظ الصفحات المكتملة."
+    }
+
+    fun resumeProcessing() {
+        if (_isProcessing.value) return
+        val doc = _activeDocument.value ?: return
+        val nextStage = StageId.entries.firstOrNull { id ->
+            val st = doc.stages.firstOrNull { it.id == id }?.status
+                ?: com.example.domain.model.StageStatus.PENDING
+            st != com.example.domain.model.StageStatus.COMPLETED &&
+                st != com.example.domain.model.StageStatus.SKIPPED
+        } ?: StageId.OCR_LAYOUT
+        executePipeline(doc, _lastIsBuiltInSample.value, nextStage, forceStartStage = false)
     }
 
     private fun executePipeline(
@@ -507,7 +590,7 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         _selectedBlockId.value = blockId
     }
 
-    private fun commitEdit(newDoc: ProjectDocument) {
+    private fun commitEdit(newDoc: ProjectDocument, editedPageIndex: Int? = null) {
         val current = _activeDocument.value
         if (current != null) {
             undoStack.add(current)
@@ -517,7 +600,13 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         }
         _activeDocument.value = newDoc
         _qualityIssues.value = QualityEngine.analyzeDocument(newDoc)
-        viewModelScope.launch { repo.saveDocument(newDoc) }
+        viewModelScope.launch {
+            if (editedPageIndex != null && newDoc.pages.size > 1) {
+                repo.savePageEdit(newDoc, editedPageIndex)
+            } else {
+                repo.saveDocument(newDoc)
+            }
+        }
     }
 
     private fun syncUndoFlags() {
@@ -559,10 +648,15 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateBlock(blockId: String, transform: (DocumentBlock) -> DocumentBlock) {
         val doc = _activeDocument.value ?: return
+        var editedPageIndex: Int? = null
         val newPages = doc.pages.map { page ->
-            page.copy(blocks = page.blocks.map { if (it.id == blockId) transform(it) else it })
+            val hasBlock = page.blocks.any { it.id == blockId }
+            if (hasBlock) {
+                editedPageIndex = page.pageIndex
+                page.copy(blocks = page.blocks.map { if (it.id == blockId) transform(it) else it })
+            } else page
         }
-        commitEdit(doc.copy(pages = newPages))
+        commitEdit(doc.copy(pages = newPages), editedPageIndex = editedPageIndex)
     }
 
     fun addBlock(type: BlockType) {
@@ -705,9 +799,15 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun restoreVersion(version: DocumentVersion) {
-        val restored = repo.fromJson(version.snapshotJson) ?: return
-        commitEdit(restored)
-        _bannerMessage.value = "تمت استعادة النسخة: ${version.label}"
+        viewModelScope.launch {
+            val restored = repo.loadVersionDocument(version)
+            if (restored != null) {
+                commitEdit(restored)
+                _bannerMessage.value = "تمت استعادة النسخة: ${version.label}"
+            } else {
+                _bannerMessage.value = "تعذّرت استعادة النسخة المطلوبة."
+            }
+        }
     }
 
     fun runAiRewrite(

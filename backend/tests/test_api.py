@@ -544,3 +544,117 @@ def test_two_hundred_page_pdf_uses_paged_results_and_persists_each_page(tmp_path
     full = client.get(f"/v1/documents/{document['id']}/structure")
     assert full.status_code == 200, full.text
     assert len(full.json()["pages"]) == page_count
+
+
+def test_arabic_extended_ranges_and_rtl_table_classification() -> None:
+    from app.main import contains_arabic
+
+    assert contains_arabic("تقرير مالي")
+    assert contains_arabic("\uFE91")  # Arabic presentation form
+    assert contains_arabic("\u0750")  # Arabic supplement
+    assert not contains_arabic("Financial Report 2026")
+    assert detect_language("\uFE91\uFEE3", ["eng", "ara"]) == "ar"
+
+
+def test_job_pause_resume_and_retry_preserve_page_checkpoints(tmp_path: Path) -> None:
+    source = tmp_path / "pause-resume.pdf"
+    pdf = canvas.Canvas(str(source), pagesize=A4)
+    pdf.setFont("Helvetica", 12)
+    pdf.drawString(60, A4[1] - 80, "Page one checkpoint kept.")
+    pdf.showPage()
+    pdf.drawString(60, A4[1] - 80, "Page two resumed.")
+    pdf.save()
+
+    app = create_app(tmp_path / "server-data")
+    client = TestClient(app)
+    with source.open("rb") as pdf_file:
+        doc = client.post(
+            "/v1/documents", files={"file": ("pause-resume.pdf", pdf_file, "application/pdf")}
+        ).json()
+
+    store = app.state.store
+    job_id = store.create_job(doc["id"], ["eng"])
+    saved_page = {
+        "id": "p0-checkpoint",
+        "page_index": 0,
+        "width": 595.0,
+        "height": 842.0,
+        "source": "digital_pdf_text",
+        "blocks": [],
+        "error": None,
+    }
+    store.save_page_result(job_id, 0, status="completed", result=saved_page)
+    store.save_page_result(job_id, 1, status="failed", error="transient error")
+
+    job_info = client.get(f"/v1/jobs/{job_id}").json()
+    assert job_info["total_pages"] == 2
+    assert job_info["completed_pages"] == 1
+    assert job_info["failed_pages"] == 1
+    assert job_info["remaining_pages"] == 0
+
+    paused = client.post(f"/v1/jobs/{job_id}/pause")
+    assert paused.status_code == 202, paused.text
+    assert paused.json()["status"] == "paused"
+
+    resumed = client.post(f"/v1/jobs/{job_id}/resume")
+    assert resumed.status_code == 202, resumed.text
+    assert resumed.json()["status"] == "queued"
+    pages = store.get_page_results(job_id)
+    assert pages[0]["status"] == "completed"
+    assert pages[1]["status"] == "queued"
+
+    retried = client.post(f"/v1/jobs/{job_id}/pause")
+    assert retried.status_code == 202
+    retry_res = client.post(f"/v1/jobs/{job_id}/retry?languages=eng")
+    assert retry_res.status_code == 202, retry_res.text
+    assert retry_res.json()["progress"] == 0.5
+    assert store.get_page_result(job_id, 0)["status"] == "completed"
+
+
+def test_list_documents_and_update_structure_endpoint(tmp_path: Path) -> None:
+    source = tmp_path / "editable.pdf"
+    make_digital_pdf(source, "Original backend text.")
+    app = create_app(tmp_path / "server-data")
+    with TestClient(app) as client:
+        with source.open("rb") as pdf_file:
+            doc = client.post(
+                "/v1/documents", files={"file": ("editable.pdf", pdf_file, "application/pdf")}
+            ).json()
+
+        listed = client.get("/v1/documents")
+        assert listed.status_code == 200
+        assert any(item["id"] == doc["id"] for item in listed.json())
+
+        started = client.post(f"/v1/documents/{doc['id']}/analysis-jobs?languages=eng").json()
+        completed = wait_for_job(client, started["id"])
+        assert completed["status"] == "completed"
+
+        updated_pages = [{
+            "id": "edited-p0",
+            "page_index": 0,
+            "width": 595.0,
+            "height": 842.0,
+            "source": "digital_pdf_text",
+            "blocks": [{
+                "id": "b1",
+                "page_index": 0,
+                "type": "paragraph",
+                "text": "نص عربي معدل",
+                "original_text": "Original backend text.",
+                "language": "ar",
+                "direction": "rtl",
+                "confidence": 1.0,
+                "reading_order": 0,
+                "bbox": [0.1, 0.1, 0.9, 0.2],
+                "source": "digital_pdf_text",
+            }],
+            "error": None,
+        }]
+        put_res = client.put(
+            f"/v1/documents/{doc['id']}/structure",
+            json={"schema_version": "1.0", "pages": updated_pages},
+        )
+        assert put_res.status_code == 200, put_res.text
+        fetched = client.get(f"/v1/documents/{doc['id']}/structure").json()
+        assert fetched["pages"][0]["blocks"][0]["text"] == "نص عربي معدل"
+
