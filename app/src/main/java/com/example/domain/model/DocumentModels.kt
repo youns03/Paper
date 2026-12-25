@@ -163,7 +163,9 @@ data class DocumentPage(
     val rotationAppliedDeg: Int = 0,
     val skewAngleDeg: Float = 0f,
     val averageConfidence: Float = 0f,
-    val blocks: List<DocumentBlock> = emptyList()
+    val blocks: List<DocumentBlock> = emptyList(),
+    /** True after a local text layer or Gemini has completely handled this page, including blank pages. */
+    val ocrCompleted: Boolean = false
 )
 
 @JsonClass(generateAdapter = true)

@@ -17,13 +17,10 @@ import java.net.URI
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "waraq_prefs")
 
 /**
- * Default backend URL used when the user has not configured one yet.
- * This is the Android emulator's alias for the host machine running the
- * FastAPI backend (`uvicorn app.main:app --host 0.0.0.0 --port 8000`).
- * On a physical device, set the LAN address of the backend host or an
- * HTTPS production URL in Settings.
+ * No backend is bundled with the Android APK. Require an explicit reachable
+ * URL instead of silently using 10.0.2.2, which works only in the emulator.
  */
-const val DEFAULT_BACKEND_BASE_URL: String = "http://10.0.2.2:8000/"
+const val DEFAULT_BACKEND_BASE_URL: String = ""
 
 /** Hosts for which plain HTTP is acceptable (local development only). */
 private val LOCAL_DEV_HOSTS: Set<String> = setOf(
@@ -81,7 +78,9 @@ data class UserPrefs(
     /** Normalized backend base URL (always ends with `/`); see [normalizeBackendBaseUrl]. */
     val backendBaseUrl: String = DEFAULT_BACKEND_BASE_URL,
     /** Decrypted in memory only; encrypted with Android Keystore at rest. */
-    val backendApiToken: String = ""
+    val backendApiToken: String = "",
+    /** Gemini key decrypted only in app memory; encrypted at rest using Android Keystore. */
+    val geminiApiKey: String = ""
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -92,6 +91,7 @@ class UserPreferencesRepository(private val context: Context) {
         val DEFAULT_TEMPLATE = stringPreferencesKey("default_template")
         val BACKEND_BASE_URL = stringPreferencesKey("backend_base_url")
         val BACKEND_API_TOKEN = stringPreferencesKey("backend_api_token_encrypted")
+        val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key_encrypted")
     }
 
     val prefsFlow: Flow<UserPrefs> = context.dataStore.data.map { p ->
@@ -109,7 +109,8 @@ class UserPreferencesRepository(private val context: Context) {
             backendBaseUrl = p[Keys.BACKEND_BASE_URL]
                 ?.let { normalizeBackendBaseUrl(it) }
                 ?: DEFAULT_BACKEND_BASE_URL,
-            backendApiToken = BackendTokenCipher.decrypt(p[Keys.BACKEND_API_TOKEN])
+            backendApiToken = BackendTokenCipher.decrypt(p[Keys.BACKEND_API_TOKEN]),
+            geminiApiKey = BackendTokenCipher.decrypt(p[Keys.GEMINI_API_KEY])
         )
     }
 
@@ -148,6 +149,16 @@ class UserPreferencesRepository(private val context: Context) {
                 } else {
                     prefs[Keys.BACKEND_API_TOKEN] = BackendTokenCipher.encrypt(rawToken.trim())
                 }
+            }
+        }.isSuccess
+    }
+
+    /** Stores or clears the user's Gemini Developer API key encrypted at rest. */
+    suspend fun setGeminiApiKey(rawKey: String): Boolean {
+        return runCatching {
+            context.dataStore.edit { preferences ->
+                if (rawKey.isBlank()) preferences.remove(Keys.GEMINI_API_KEY)
+                else preferences[Keys.GEMINI_API_KEY] = BackendTokenCipher.encrypt(rawKey.trim())
             }
         }.isSuccess
     }

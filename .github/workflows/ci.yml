@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# Keep only the newest run for each event/branch pair. Push and PR checks remain independent.
+concurrency:
+  group: paper-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+
 jobs:
   backend-tests:
     name: Backend tests (Python)
@@ -51,8 +56,7 @@ jobs:
           packages: "platform-tools platforms;android-37.0 build-tools;37.0.0"
       - name: Run Android unit tests
         run: |
-          # Maven Central intermittently returns HTTP 429 for this large
-          # Robolectric artifact; retry a few times before failing the job.
+          # Retry transient dependency-resolution or repository throttling failures.
           for attempt in 1 2 3; do
             ./gradlew :app:testDebugUnitTest --stacktrace && break
             if [ "$attempt" = "3" ]; then exit 1; fi
@@ -74,6 +78,13 @@ jobs:
             echo "Gradle attempt $attempt failed; retrying in 20s..."
             sleep 20
           done
+      - name: Upload debug APK for device acceptance testing
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
       - name: Create ephemeral release keystore (validation only)
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/paper-ci-validation.jks

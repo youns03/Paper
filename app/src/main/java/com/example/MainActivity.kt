@@ -349,9 +349,8 @@ private fun WaraqStudioApp(vm: WaraqViewModel = viewModel()) {
                                             onLanguageChange = vm::setLanguage,
                                             onThemeChange = vm::setTheme,
                                             onDefaultModeChange = vm::setDefaultMode,
-                                            onBackendBaseUrlChange = { url -> vm.setBackendBaseUrl(url) },
-                                            onBackendApiTokenChange = { token -> vm.setBackendApiToken(token) },
-                                            onTestBackendConnection = { vm.testBackendConnection() }
+                                            onGeminiApiKeyChange = { key -> vm.setGeminiApiKey(key) },
+                                            onTestGeminiConnection = { key -> vm.testGeminiConnection(key) }
                                         )
 
                                         else -> Unit

@@ -5,16 +5,16 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import com.example.data.ai.DocumentAiRepository
-import com.example.data.ai.BackendDocumentAiRepository
-import com.example.data.ai.BackendOcrProgress
-import com.example.data.remote.BackendApiException
+import com.example.data.ai.GeminiDocumentAiRepository
 import com.example.data.export.DocumentExporter
 import com.example.data.local.ProjectDao
 import com.example.data.local.ProjectEntity
+import com.example.data.local.DocumentPageEntity
 import com.example.data.local.VersionEntity
 import com.example.data.pdf.ImageEnhancer
 import com.example.data.pdf.PdfInspectionResult
 import com.example.data.pdf.PdfProcessor
+import com.example.data.pdf.PdfDigitalTextExtractor
 import com.example.data.pdf.SamplePdfGenerator
 import com.example.data.quality.QualityEngine
 import com.example.domain.model.DocumentPage
@@ -53,6 +53,7 @@ class ProjectRepository(
         .addLast(KotlinJsonAdapterFactory())
         .build()
     private val docAdapter = moshi.adapter(ProjectDocument::class.java)
+    private val pageAdapter = moshi.adapter(DocumentPage::class.java)
 
     val projectSummaries: Flow<List<ProjectSummary>> = dao.observeAllProjects().map { list ->
         list.map { e ->
@@ -92,8 +93,29 @@ class ProjectRepository(
         withContext(Dispatchers.IO) { SamplePdfGenerator.generateArabicSamplePdf(context, projectId) }
 
     suspend fun loadDocument(projectId: String): ProjectDocument? = withContext(Dispatchers.IO) {
-        dao.getProjectById(projectId)?.let { entity ->
-            runCatching { docAdapter.fromJson(entity.documentJson) }.getOrNull()
+        val entity = dao.getProjectById(projectId) ?: return@withContext null
+        val storedDocument = runCatching { docAdapter.fromJson(entity.documentJson) }.getOrNull()
+            ?: return@withContext null
+        val pageRows = dao.getPagesForProject(projectId)
+
+        if (pageRows.isEmpty() && storedDocument.pages.isNotEmpty()) {
+            // Lazy, non-destructive migration for projects saved by database schema v1.
+            val pageEntities = storedDocument.pages.map { page ->
+                DocumentPageEntity(projectId, page.pageIndex, pageAdapter.toJson(page))
+            }
+            dao.replaceProjectAndPages(
+                entity.copy(documentJson = docAdapter.toJson(storedDocument.copy(pages = emptyList()))),
+                pageEntities
+            )
+            storedDocument
+        } else if (pageRows.isNotEmpty()) {
+            val pages = pageRows.map { row ->
+                pageAdapter.fromJson(row.pageJson)
+                    ?: throw IllegalStateException("تعذّر قراءة بيانات الصفحة ${row.pageIndex + 1}.")
+            }
+            storedDocument.copy(pages = pages)
+        } else {
+            storedDocument
         }
     }
 
@@ -125,10 +147,70 @@ class ProjectRepository(
                     ?: updatedDoc.pages.firstOrNull()?.originalImagePath,
                 hasIssues = issues.isNotEmpty(),
                 updatedAt = updatedDoc.metadata.updatedAt,
-                documentJson = docAdapter.toJson(updatedDoc)
+                // Page payloads live in document_pages so a single OCR checkpoint never rewrites
+                // every already-processed page.
+                documentJson = docAdapter.toJson(updatedDoc.copy(pages = emptyList()))
             )
-            dao.upsertProject(entity)
+            val pageEntities = updatedDoc.pages.map { page ->
+                DocumentPageEntity(updatedDoc.id, page.pageIndex, pageAdapter.toJson(page))
+            }
+            dao.replaceProjectAndPages(entity, pageEntities)
         }
+
+    /**
+     * Saves project metadata and one completed OCR page in a single Room transaction.
+     * This prevents O(n²) whole-document JSON rewrites for long PDFs.
+     */
+    suspend fun savePageCheckpoint(
+        document: ProjectDocument,
+        completedPage: DocumentPage,
+        status: String = "PROCESSING"
+    ) = withContext(Dispatchers.IO) {
+        val updatedDoc = document.copy(
+            metadata = document.metadata.copy(updatedAt = System.currentTimeMillis())
+        )
+        val existing = dao.getProjectById(updatedDoc.id)
+        val previousPage = dao.getPageForProject(updatedDoc.id, completedPage.pageIndex)
+            ?.let { pageAdapter.fromJson(it.pageJson) }
+        val previousBlockCount = existing?.blockCount ?: 0
+        val previousPageBlockCount = previousPage?.blocks?.size ?: 0
+        val newPageBlockCount = completedPage.blocks.size
+        val updatedBlockCount = (previousBlockCount - previousPageBlockCount + newPageBlockCount)
+            .coerceAtLeast(0)
+        val previousConfidenceSum = (existing?.averageConfidence ?: 0f) * previousBlockCount
+        val previousPageConfidenceSum = previousPage?.blocks?.sumOf { it.confidence.toDouble() } ?: 0.0
+        val newPageConfidenceSum = completedPage.blocks.sumOf { it.confidence.toDouble() }
+        val updatedConfidenceSum = previousConfidenceSum - previousPageConfidenceSum + newPageConfidenceSum
+        val updatedAverageConfidence = if (updatedBlockCount == 0) 0f
+            else (updatedConfidenceSum / updatedBlockCount).toFloat()
+        val pageHasIssues = QualityEngine.analyzeDocument(updatedDoc.copy(pages = listOf(completedPage))).isNotEmpty()
+
+        val entity = ProjectEntity(
+            id = updatedDoc.id,
+            title = updatedDoc.metadata.title.ifBlank { updatedDoc.metadata.sourceFileName },
+            sourceFileName = updatedDoc.metadata.sourceFileName,
+            pageCount = updatedDoc.pages.size.coerceAtLeast(updatedDoc.metadata.pageCount),
+            blockCount = updatedBlockCount,
+            fileSizeBytes = updatedDoc.metadata.fileSizeBytes,
+            languagesCsv = updatedDoc.metadata.detectedLanguages.joinToString(","),
+            reconstructionMode = updatedDoc.reconstructionMode.name,
+            templateId = updatedDoc.templateId.name,
+            status = status,
+            averageConfidence = updatedAverageConfidence,
+            thumbnailPath = if (completedPage.pageIndex == 0) {
+                completedPage.enhancedImagePath ?: completedPage.originalImagePath
+            } else {
+                existing?.thumbnailPath
+            },
+            hasIssues = (existing?.hasIssues == true) || pageHasIssues,
+            updatedAt = updatedDoc.metadata.updatedAt,
+            documentJson = docAdapter.toJson(updatedDoc.copy(pages = emptyList()))
+        )
+        dao.upsertProjectAndPage(
+            entity,
+            DocumentPageEntity(updatedDoc.id, completedPage.pageIndex, pageAdapter.toJson(completedPage))
+        )
+    }
 
     suspend fun saveVersionSnapshot(document: ProjectDocument, label: String) =
         withContext(Dispatchers.IO) {
@@ -165,8 +247,7 @@ class ProjectRepository(
     }
 
     suspend fun deleteProject(projectId: String) = withContext(Dispatchers.IO) {
-        dao.deleteVersionsForProject(projectId)
-        dao.deleteProjectById(projectId)
+        dao.deleteProjectData(projectId)
         val dir = File(context.filesDir, "projects/$projectId")
         if (dir.exists()) dir.deleteRecursively()
     }
@@ -233,12 +314,28 @@ class ProjectRepository(
             )
             delay(180)
             updateStage(StageId.INGEST, StageStatus.COMPLETED, 1f, "تم فحص ${check.pageCount} صفحات بأمان", System.currentTimeMillis() - t0)
+            saveDocument(doc, status = "PROCESSING")
         }
 
-        // Stage 2: Render & Classify Pages
+        // Stage 2: extract selectable PDF text locally, then render and classify pages.
         if (startIndex <= 1) {
             val t0 = System.currentTimeMillis()
-            updateStage(StageId.ANALYZE_PAGES, StageStatus.RUNNING, 0.1f, "تصيير وتحليل نوع كل صفحة...")
+            updateStage(
+                StageId.ANALYZE_PAGES,
+                StageStatus.RUNNING,
+                0.05f,
+                "استخراج النص الرقمي المحلي ثم تحليل الصفحات..."
+            )
+
+            // PDFBox reads the embedded text layer once for the whole file using bounded
+            // heap memory and temporary-file buffering. Unreadable PDFs fall back to Gemini OCR.
+            val localTextByPage = try {
+                PdfDigitalTextExtractor.extract(context, File(doc.originalFilePath))
+            } catch (_: Exception) {
+                // A PDFBox parsing limitation must not block the image-OCR fallback.
+                emptyMap()
+            }
+
             val pages = mutableListOf<DocumentPage>()
             val total = doc.metadata.pageCount.coerceAtLeast(1)
             PdfProcessor.renderPages(
@@ -246,27 +343,60 @@ class ProjectRepository(
                 outputDir = dir,
                 pageCount = total
             ) { rendered ->
+                // Tables, charts, mixed-image pages, and scanned pages stay on the Gemini path.
+                // The local text layer is only accepted for pages classified as regular digital text.
+                val candidateBlocks = if (rendered.classifiedType == PageType.DIGITAL_TEXT) {
+                    localTextByPage[rendered.pageIndex].orEmpty()
+                } else {
+                    emptyList()
+                }
+                val localBlocks = candidateBlocks.takeIf(PdfDigitalTextExtractor::hasUsableText).orEmpty()
+                val hasSelectableText = localBlocks.isNotEmpty()
+                val isBlankPage = !hasSelectableText &&
+                    PdfDigitalTextExtractor.isEffectivelyBlankPage(rendered.inkDensity)
+                val isLocallyComplete = hasSelectableText || isBlankPage
+
+                // If the bitmap looks text-like but PDFBox could not find a selectable layer,
+                // treat it as a scan instead of silently skipping enhancement and cloud OCR.
+                val effectivePageType = when {
+                    isLocallyComplete -> PageType.DIGITAL_TEXT
+                    rendered.classifiedType == PageType.DIGITAL_TEXT -> PageType.SCANNED_IMAGE
+                    else -> rendered.classifiedType
+                }
                 pages.add(
                     DocumentPage(
                         pageIndex = rendered.pageIndex,
                         widthPx = rendered.widthPx,
                         heightPx = rendered.heightPx,
-                        pageType = rendered.classifiedType,
+                        pageType = effectivePageType,
                         detectedLanguages = doc.metadata.detectedLanguages,
                         originalImagePath = rendered.bitmapPath,
-                        enhancedImagePath = rendered.bitmapPath
+                        enhancedImagePath = rendered.bitmapPath,
+                        blocks = localBlocks,
+                        averageConfidence = if (localBlocks.isEmpty()) 0f
+                            else localBlocks.map { it.confidence }.average().toFloat(),
+                        ocrCompleted = isLocallyComplete
                     )
                 )
                 val current = pages.size
+                val locallyExtracted = pages.count { it.ocrCompleted }
                 updateStage(
                     StageId.ANALYZE_PAGES,
                     StageStatus.RUNNING,
                     current.toFloat() / total,
-                    "تحليل الصفحة $current من $total (${rendered.classifiedType.name})"
+                    "تحليل الصفحة $current من $total — استخراج محلي: $locallyExtracted"
                 )
             }
             doc = doc.copy(pages = pages)
-            updateStage(StageId.ANALYZE_PAGES, StageStatus.COMPLETED, 1f, "اكتمل تصنيف ${pages.size} صفحات", System.currentTimeMillis() - t0)
+            val localPageCount = pages.count { it.ocrCompleted }
+            updateStage(
+                StageId.ANALYZE_PAGES,
+                StageStatus.COMPLETED,
+                1f,
+                "تم تحليل ${pages.size} صفحة؛ اكتمل محليًا النص الرقمي والصفحات الفارغة في $localPageCount صفحة",
+                System.currentTimeMillis() - t0
+            )
+            saveDocument(doc, status = "PROCESSING")
         }
 
         // Stage 3: Real Pixel-Level Image Enhancement
@@ -306,130 +436,98 @@ class ProjectRepository(
             }
             doc = doc.copy(pages = enhancedPages)
             updateStage(StageId.ENHANCE_IMAGES, StageStatus.COMPLETED, 1f, "تم حفظ النسخ المحسّنة مع الإبقاء على الأصل", System.currentTimeMillis() - t0)
+            saveDocument(doc, status = "PROCESSING")
         }
 
-        // Stage 4: OCR & Layout Extraction (via DocumentAiRepository interface)
+        // Stage 4: OCR remaining image pages through Gemini; digital text pages are already complete.
         if (startIndex <= 3) {
             val t0 = System.currentTimeMillis()
-            val backendRepo = aiRepository as? BackendDocumentAiRepository
-            if (backendRepo == null && !aiRepository.isLiveAiConnected) {
-                doc = doc.copy(
-                    pages = doc.pages.map { it.copy(blocks = emptyList(), averageConfidence = 0f) },
-                    isPlaceholderAiUsed = false
-                )
-                updateStage(
-                    StageId.OCR_LAYOUT,
-                    StageStatus.FAILED,
-                    1f,
-                    "تعذّر استخراج النص: لم يُهيّأ خادم Paper بعد. اضبط عنوان الخادم في الإعدادات.",
-                    System.currentTimeMillis() - t0,
-                    "Backend OCR provider is not configured."
-                )
-            } else if (backendRepo != null) {
-                updateStage(StageId.OCR_LAYOUT, StageStatus.RUNNING, 0.05f, "رفع المستند إلى خادم Paper للتحليل...")
-                try {
-                    val enhancedPageFiles = doc.pages
-                        .asSequence()
-                        .filter { page ->
-                            page.pageType in setOf(
-                                PageType.SCANNED_IMAGE,
-                                PageType.MIXED,
-                                PageType.TABLE_HEAVY,
-                                PageType.DIAGRAM_CHART,
-                                PageType.MULTI_COLUMN
-                            )
-                        }
-                        .mapNotNull { page ->
-                            page.enhancedImagePath
-                                ?.takeIf { it.isNotBlank() && File(it).isFile }
-                                ?.let { page.pageIndex to File(it) }
-                        }
-                        .toMap()
-                    val blocksByPage = backendRepo.analyzeDocument(
-                        sourceFile = File(doc.originalFilePath),
-                        selectedLanguages = doc.metadata.detectedLanguages,
-                        enhancedPageFiles = enhancedPageFiles
-                    ) { progress: BackendOcrProgress ->
-                        updateStage(
-                            StageId.OCR_LAYOUT,
-                            StageStatus.RUNNING,
-                            (0.05f + 0.9f * progress.progress).coerceIn(0f, 1f),
-                            "تحليل الخادم: ${progress.stage} (${(progress.progress * 100).toInt()}%)"
-                        )
-                    }
-                    val analyzedPages = doc.pages.map { page ->
-                        val blocks = blocksByPage[page.pageIndex].orEmpty()
-                        page.copy(
-                            blocks = blocks,
-                            averageConfidence = if (blocks.isEmpty()) 0f else blocks.map { it.confidence }.average().toFloat()
-                        )
-                    }
-                    doc = doc.copy(pages = analyzedPages, isPlaceholderAiUsed = false)
-                    val totalBlocks = analyzedPages.sumOf { it.blocks.size }
+            val pendingPageCount = doc.pages.count { !it.ocrCompleted }
+            val geminiRepo = aiRepository as? GeminiDocumentAiRepository
+
+            when {
+                pendingPageCount == 0 -> {
                     updateStage(
                         StageId.OCR_LAYOUT,
                         StageStatus.COMPLETED,
                         1f,
-                        "اكتمل استخراج $totalBlocks عنصراً عبر خادم Paper.",
+                        "اكتمل استخراج النص المحلي من جميع صفحات PDF دون الحاجة إلى Gemini.",
                         System.currentTimeMillis() - t0
                     )
-                } catch (error: BackendApiException) {
-                    doc = doc.copy(
-                        pages = doc.pages.map { it.copy(blocks = emptyList(), averageConfidence = 0f) },
-                        isPlaceholderAiUsed = false
-                    )
-                    updateStage(
-                        StageId.OCR_LAYOUT,
-                        StageStatus.FAILED,
-                        1f,
-                        "فشل استخراج النص عبر خادم Paper.",
-                        System.currentTimeMillis() - t0,
-                        error.message
-                    )
-                } catch (error: Exception) {
-                    doc = doc.copy(
-                        pages = doc.pages.map { it.copy(blocks = emptyList(), averageConfidence = 0f) },
-                        isPlaceholderAiUsed = false
-                    )
-                    updateStage(
-                        StageId.OCR_LAYOUT,
-                        StageStatus.FAILED,
-                        1f,
-                        "فشل استخراج النص عبر خادم Paper.",
-                        System.currentTimeMillis() - t0,
-                        error.message ?: error.javaClass.simpleName
-                    )
+                    saveDocument(doc, status = "PROCESSING")
                 }
-            } else {
-                updateStage(StageId.OCR_LAYOUT, StageStatus.RUNNING, 0.2f, "تشغيل مزود استخراج المستند...")
-                val analyzedPages = doc.pages.mapIndexed { idx, page ->
-                    val blocks = aiRepository.extractStructuredBlocks(
-                        pageIndex = page.pageIndex,
-                        pageType = page.pageType,
-                        selectedLanguages = doc.metadata.detectedLanguages,
-                        isBuiltInSample = isBuiltInSample,
-                        sourceFileName = doc.metadata.sourceFileName
+
+                geminiRepo == null || !geminiRepo.isLiveAiConnected -> {
+                    val message = "توجد $pendingPageCount صفحة مصوّرة أو معقدة تحتاج OCR عبر Gemini. أضف مفتاح Gemini من الإعدادات ثم استأنف المعالجة."
+                    updateStage(
+                        StageId.OCR_LAYOUT,
+                        StageStatus.FAILED,
+                        1f,
+                        message,
+                        System.currentTimeMillis() - t0,
+                        "Gemini API key is not configured for remaining image pages."
                     )
+                    saveDocument(doc, status = "ERROR")
+                }
+
+                else -> {
                     updateStage(
                         StageId.OCR_LAYOUT,
                         StageStatus.RUNNING,
-                        (idx + 1f) / doc.pages.size.coerceAtLeast(1),
-                        "تحليل عناصر الصفحة ${idx + 1}"
+                        0.02f,
+                        "تم استخراج النص الرقمي محليًا؛ يجري الآن OCR للصفحات المصوّرة المتبقية عبر Gemini..."
                     )
-                    page.copy(
-                        blocks = blocks,
-                        averageConfidence = if (blocks.isEmpty()) 0f else blocks.map { it.confidence }.average().toFloat()
-                    )
+                    try {
+                        val analyzedPages = geminiRepo.analyzeDocument(
+                            pages = doc.pages,
+                            selectedLanguages = doc.metadata.detectedLanguages
+                        ) { completedPage, completedCount, totalPages ->
+                            val updatedPages = doc.pages.map { page ->
+                                if (page.pageIndex == completedPage.pageIndex) completedPage else page
+                            }
+                            doc = doc.copy(pages = updatedPages, isPlaceholderAiUsed = false)
+                            // Durable page-level checkpoint after each successful Gemini page.
+                            savePageCheckpoint(doc, completedPage, status = "PROCESSING")
+                            val progress = completedCount.toFloat() / totalPages.coerceAtLeast(1)
+                            updateStage(
+                                StageId.OCR_LAYOUT,
+                                StageStatus.RUNNING,
+                                (0.05f + 0.9f * progress).coerceIn(0f, 0.99f),
+                                "اكتمل OCR للصفحة ${completedPage.pageIndex + 1} من $totalPages عبر Gemini."
+                            )
+                        }
+                        doc = doc.copy(pages = analyzedPages, isPlaceholderAiUsed = false)
+                        val totalBlocks = analyzedPages.sumOf { it.blocks.size }
+                        updateStage(
+                            StageId.OCR_LAYOUT,
+                            StageStatus.COMPLETED,
+                            1f,
+                            "اكتمل استخراج $totalBlocks عنصرًا؛ شملت المعالجة المحلية وGemini ${analyzedPages.size} صفحة.",
+                            System.currentTimeMillis() - t0
+                        )
+                        saveDocument(doc, status = "PROCESSING")
+                    } catch (error: kotlinx.coroutines.CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        updateStage(
+                            StageId.OCR_LAYOUT,
+                            StageStatus.FAILED,
+                            1f,
+                            "توقفت معالجة Gemini. الصفحات المكتملة محفوظة ويمكن استئناف الباقي.",
+                            System.currentTimeMillis() - t0,
+                            error.message ?: error.javaClass.simpleName
+                        )
+                        saveDocument(doc, status = "ERROR")
+                    }
                 }
-                doc = doc.copy(pages = analyzedPages, isPlaceholderAiUsed = false)
-                updateStage(
-                    StageId.OCR_LAYOUT,
-                    StageStatus.COMPLETED,
-                    1f,
-                    "اكتمل استخراج المحتوى عبر المزود المتصل.",
-                    System.currentTimeMillis() - t0
-                )
             }
+        }
+
+        // A failed OCR stage must remain an error; never present a document
+        // with no/partial extraction as a successful reconstructed project.
+        if (doc.stages.firstOrNull { it.id == StageId.OCR_LAYOUT }?.status == StageStatus.FAILED) {
+            saveDocument(doc, status = "ERROR")
+            return@withContext doc
         }
 
         // Stage 5: Document Reconstruction

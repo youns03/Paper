@@ -4,13 +4,23 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
+import androidx.work.NetworkType
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.workDataOf
 import com.example.core.prefs.UserPreferencesRepository
 import com.example.core.prefs.UserPrefs
-import com.example.data.ai.BackendDocumentAiRepository
+import com.example.data.ai.GeminiDocumentAiRepository
+import com.example.data.ai.GeminiConnectionResult
 import com.example.data.local.AppDatabase
 import com.example.data.pdf.PdfInspectionResult
 import com.example.data.quality.QualityEngine
 import com.example.data.repository.ProjectRepository
+import com.example.data.worker.DocumentProcessingWorker
 import com.example.domain.model.AppLanguage
 import com.example.domain.model.BlockType
 import com.example.domain.model.DocumentBlock
@@ -32,13 +42,19 @@ import com.example.domain.model.TemplateId
 import com.example.domain.model.TextDirection
 import com.example.domain.model.ThemePreference
 import com.example.domain.model.defaultStages
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 sealed interface AppScreen {
     data object Home : AppScreen
@@ -65,12 +81,9 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     private val prefsRepo = UserPreferencesRepository(application)
     private val db = AppDatabase.getInstance(application)
     @Volatile
-    private var currentBackendBaseUrl: String = com.example.core.prefs.DEFAULT_BACKEND_BASE_URL
-    @Volatile
-    private var currentBackendApiToken: String? = null
-    private val aiRepo = BackendDocumentAiRepository(
-        baseUrlProvider = { currentBackendBaseUrl },
-        apiTokenProvider = { currentBackendApiToken }
+    private var currentGeminiApiKey: String = ""
+    private val aiRepo = GeminiDocumentAiRepository(
+        apiKeyProvider = { currentGeminiApiKey }
     )
     private val repo = ProjectRepository(application, db.projectDao(), aiRepo)
 
@@ -86,8 +99,7 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             prefsRepo.prefsFlow.collect { prefs ->
-                currentBackendBaseUrl = prefs.backendBaseUrl
-                currentBackendApiToken = prefs.backendApiToken.takeIf { it.isNotBlank() }
+                currentGeminiApiKey = prefs.geminiApiKey
             }
         }
     }
@@ -123,6 +135,10 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isProcessing = MutableStateFlow(false)
     val isProcessing: StateFlow<Boolean> = _isProcessing.asStateFlow()
+
+    private var processingObserverJob: Job? = null
+    private var observedCompletedPages: Int = -1
+    private var observedStage: String? = null
 
     private val _lastIsBuiltInSample = MutableStateFlow(false)
 
@@ -188,33 +204,16 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { prefsRepo.setDefaultTemplate(templateId) }
     }
 
-    /**
-     * Saves a validated backend base URL.
-     * @return true when the URL passed validation and was stored.
-     */
-    suspend fun setBackendBaseUrl(rawUrl: String): Boolean =
-        prefsRepo.setBackendBaseUrl(rawUrl)
-
-    /** Stores or clears the backend Bearer token using Android Keystore encryption. */
-    suspend fun setBackendApiToken(rawToken: String): Boolean =
-        prefsRepo.setBackendApiToken(rawToken)
-
-    /**
-     * Probes `GET /health` on the currently configured backend.
-     * @return true when the backend answered with status "ok".
-     */
-    suspend fun testBackendConnection(): Boolean {
-        val url = userPrefs.value.backendBaseUrl
-        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching {
-                val api = com.example.data.remote.PaperApiFactory.create(
-                    url,
-                    userPrefs.value.backendApiToken.takeIf { it.isNotBlank() }
-                )
-                api.health().status == "ok" && api.session().authenticated
-            }.getOrDefault(false)
-        }
+    /** Saves the Gemini key using Android Keystore-backed encryption. */
+    suspend fun setGeminiApiKey(rawKey: String): Boolean {
+        val saved = prefsRepo.setGeminiApiKey(rawKey)
+        if (saved) currentGeminiApiKey = rawKey.trim()
+        return saved
     }
+
+    /** Tests the exact key currently entered in Settings with a real Gemini request. */
+    suspend fun testGeminiConnection(candidateKey: String): GeminiConnectionResult =
+        aiRepo.testConnection(candidateKey)
 
     fun onPdfPicked(uri: Uri) {
         viewModelScope.launch {
@@ -270,53 +269,174 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startPipeline() {
+        if (_isProcessing.value) return
         val pending = _pendingImport.value ?: return
         if (pending.inspection.isCorrupted || pending.inspection.isEncrypted) {
             _bannerMessage.value = pending.inspection.errorMessage ?: "الملف غير صالح للمعالجة"
             return
         }
-        val initialDoc = ProjectDocument(
-            id = pending.projectId,
-            metadata = com.example.domain.model.DocumentMetadata(
-                title = pending.inspection.sourceFileName.substringBeforeLast('.'),
-                sourceFileName = pending.inspection.sourceFileName,
-                fileSizeBytes = pending.inspection.fileSizeBytes,
-                pageCount = pending.inspection.pageCount,
-                detectedLanguages = pending.selectedLanguages.ifEmpty { setOf("ar") }.toList()
-            ),
-            originalFilePath = pending.inspection.originalFilePath,
-            workingFilePath = pending.inspection.originalFilePath,
-            reconstructionMode = pending.reconstructionMode,
-            templateId = pending.templateId,
-            enhancementOptions = pending.enhancement,
-            stages = defaultStages()
-        )
-        _lastIsBuiltInSample.value = pending.isBuiltInSample
-        _activeDocument.value = initialDoc
-        _activePageIndex.value = 0
-        navigateTo(AppScreen.Pipeline)
-        executePipeline(initialDoc, pending.isBuiltInSample, StageId.INGEST)
+        viewModelScope.launch {
+            // Wait for DataStore's first emission to avoid a false missing-key state.
+            currentGeminiApiKey = prefsRepo.prefsFlow.first().geminiApiKey
+            _bannerMessage.value = null
+            val initialDoc = ProjectDocument(
+                id = pending.projectId,
+                metadata = com.example.domain.model.DocumentMetadata(
+                    title = pending.inspection.sourceFileName.substringBeforeLast('.'),
+                    sourceFileName = pending.inspection.sourceFileName,
+                    fileSizeBytes = pending.inspection.fileSizeBytes,
+                    pageCount = pending.inspection.pageCount,
+                    detectedLanguages = pending.selectedLanguages.ifEmpty { setOf("ar") }.toList()
+                ),
+                originalFilePath = pending.inspection.originalFilePath,
+                workingFilePath = pending.inspection.originalFilePath,
+                reconstructionMode = pending.reconstructionMode,
+                templateId = pending.templateId,
+                enhancementOptions = pending.enhancement,
+                stages = defaultStages()
+            )
+            _lastIsBuiltInSample.value = pending.isBuiltInSample
+            _activeDocument.value = initialDoc
+            _activePageIndex.value = 0
+            navigateTo(AppScreen.Pipeline)
+            executePipeline(initialDoc, pending.isBuiltInSample, StageId.INGEST)
+        }
     }
 
     fun retryPipelineFrom(stageId: StageId) {
+        if (_isProcessing.value) return
         val doc = _activeDocument.value ?: return
-        executePipeline(doc, _lastIsBuiltInSample.value, stageId)
+        executePipeline(doc, _lastIsBuiltInSample.value, stageId, forceStartStage = true)
     }
 
-    private fun executePipeline(doc: ProjectDocument, isBuiltInSample: Boolean, startFrom: StageId) {
+    private fun executePipeline(
+        doc: ProjectDocument,
+        isBuiltInSample: Boolean,
+        startFrom: StageId,
+        forceStartStage: Boolean = false
+    ) {
+        processingObserverJob?.cancel()
+        observedCompletedPages = -1
+        observedStage = null
         viewModelScope.launch {
             _isProcessing.value = true
-            val result = repo.runPipeline(doc, isBuiltInSample, startFrom) { progressDoc ->
-                _activeDocument.value = progressDoc
+            try {
+                // The project must exist in Room before WorkManager starts. The worker can then
+                // recover it after process death and continue from its last durable checkpoint.
+                repo.saveDocument(doc, status = "QUEUED")
+                val request = OneTimeWorkRequestBuilder<DocumentProcessingWorker>()
+                    .setInputData(
+                        workDataOf(
+                            DocumentProcessingWorker.KEY_PROJECT_ID to doc.id,
+                            DocumentProcessingWorker.KEY_IS_BUILT_IN_SAMPLE to isBuiltInSample,
+                            DocumentProcessingWorker.KEY_START_STAGE to startFrom.name,
+                            DocumentProcessingWorker.KEY_FORCE_START_STAGE to forceStartStage
+                        )
+                    )
+                    .setConstraints(
+                        Constraints.Builder()
+                            .setRequiredNetworkType(NetworkType.CONNECTED)
+                            .build()
+                    )
+                    .addTag(DocumentProcessingWorker.TAG)
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+                    .build()
+                WorkManager.getInstance(getApplication()).enqueueUniqueWork(
+                    DocumentProcessingWorker.uniqueWorkName(doc.id),
+                    ExistingWorkPolicy.REPLACE,
+                    request
+                )
+                observeProcessingWork(doc.id)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _isProcessing.value = false
+                _bannerMessage.value = error.localizedMessage
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "تعذّر جدولة معالجة المستند."
             }
-            _activeDocument.value = result
-            _qualityIssues.value = QualityEngine.analyzeDocument(result)
-            _selectedBlockId.value = result.pages.firstOrNull()?.blocks?.firstOrNull()?.id
-            undoStack.clear()
-            redoStack.clear()
-            syncUndoFlags()
-            observeProjectVersions(result.id)
-            _isProcessing.value = false
+        }
+    }
+
+    private fun observeProcessingWork(projectId: String) {
+        processingObserverJob?.cancel()
+        processingObserverJob = viewModelScope.launch {
+            val uniqueName = DocumentProcessingWorker.uniqueWorkName(projectId)
+            WorkManager.getInstance(getApplication())
+                .getWorkInfosForUniqueWorkFlow(uniqueName)
+                .takeWhile { workInfos ->
+                    val work = workInfos.firstOrNull {
+                        it.state == WorkInfo.State.ENQUEUED ||
+                            it.state == WorkInfo.State.RUNNING ||
+                            it.state == WorkInfo.State.BLOCKED
+                    } ?: workInfos.lastOrNull() ?: return@takeWhile true
+                    val active = work.state == WorkInfo.State.ENQUEUED ||
+                        work.state == WorkInfo.State.RUNNING ||
+                        work.state == WorkInfo.State.BLOCKED
+                    _isProcessing.value = active
+
+                    val completedPages = work.progress.getInt(
+                        DocumentProcessingWorker.KEY_PROGRESS_COMPLETED_PAGES, -1
+                    )
+                    val stage = work.progress.getString(DocumentProcessingWorker.KEY_PROGRESS_STAGE)
+                    val fraction = work.progress.getFloat(
+                        DocumentProcessingWorker.KEY_PROGRESS_FRACTION, -1f
+                    )
+                    val progressMessage = work.progress.getString(
+                        DocumentProcessingWorker.KEY_PROGRESS_MESSAGE
+                    )
+                    val activeStageId = stage?.let { name ->
+                        runCatching { StageId.valueOf(name) }.getOrNull()
+                    }
+                    val currentDocument = _activeDocument.value
+                    if (currentDocument?.id == projectId && activeStageId != null && fraction >= 0f) {
+                        _activeDocument.value = currentDocument.copy(
+                            stages = currentDocument.stages.map { state ->
+                                if (state.id == activeStageId) state.copy(
+                                    status = com.example.domain.model.StageStatus.RUNNING,
+                                    progress = fraction.coerceIn(0f, 1f),
+                                    message = progressMessage?.takeIf { it.isNotBlank() } ?: state.message
+                                ) else state
+                            }
+                        )
+                    }
+                    val stageChanged = stage != observedStage
+                    val completedPageCountChanged = completedPages != observedCompletedPages
+                    observedCompletedPages = completedPages
+                    observedStage = stage
+                    if (stageChanged || completedPageCountChanged || work.state.isFinished) {
+                        runCatching { repo.loadDocument(projectId) }.getOrNull()?.let { latest ->
+                            if (_activeDocument.value?.id == projectId) {
+                                _activeDocument.value = latest
+                            }
+                            if (work.state.isFinished) {
+                                _qualityIssues.value = QualityEngine.analyzeDocument(latest)
+                                _selectedBlockId.value = latest.pages.firstOrNull()?.blocks?.firstOrNull()?.id
+                                observeProjectVersions(latest.id)
+                            }
+                        }
+                    }
+
+                    when (work.state) {
+                        WorkInfo.State.SUCCEEDED -> {
+                            _isProcessing.value = false
+                            _bannerMessage.value = "اكتملت معالجة المستند بنجاح."
+                        }
+                        WorkInfo.State.FAILED -> {
+                            _isProcessing.value = false
+                            _bannerMessage.value = work.outputData.getString(
+                                DocumentProcessingWorker.KEY_ERROR
+                            ) ?: "توقفت المعالجة. يمكنك استئنافها من المرحلة غير المكتملة."
+                        }
+                        WorkInfo.State.CANCELLED -> {
+                            _isProcessing.value = false
+                            _bannerMessage.value = "تم إيقاف معالجة المستند."
+                        }
+                        else -> Unit
+                    }
+                    !work.state.isFinished
+                }
+                .collect { }
         }
     }
 
@@ -331,7 +451,11 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
             redoStack.clear()
             syncUndoFlags()
             observeProjectVersions(doc.id)
+            _isProcessing.value = false
+            observedCompletedPages = -1
+            observedStage = null
             navigateTo(target)
+            observeProcessingWork(projectId)
         }
     }
 
@@ -602,20 +726,28 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isRewriting.value = true
             _rewriteResult.value = null
-            val result = repo.rewriteText(
-                RewriteRequest(
-                    originalText = text,
-                    mode = mode,
-                    sourceLanguage = sourceLang,
-                    targetLanguage = targetLang,
-                    audience = audience,
-                    formalityLevel = formality,
-                    lengthPreference = "balanced",
-                    protectedTerms = protectedTermsCsv.split(",", "،").map { it.trim() }.filter { it.isNotEmpty() }
+            try {
+                _rewriteResult.value = repo.rewriteText(
+                    RewriteRequest(
+                        originalText = text,
+                        mode = mode,
+                        sourceLanguage = sourceLang,
+                        targetLanguage = targetLang,
+                        audience = audience,
+                        formalityLevel = formality,
+                        lengthPreference = "balanced",
+                        protectedTerms = protectedTermsCsv.split(",", "،").map { it.trim() }.filter { it.isNotEmpty() }
+                    )
                 )
-            )
-            _rewriteResult.value = result
-            _isRewriting.value = false
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _bannerMessage.value = error.localizedMessage
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "تعذّرت إعادة الصياغة عبر Gemini. تحقق من الاتصال والحصة ثم أعد المحاولة."
+            } finally {
+                _isRewriting.value = false
+            }
         }
     }
 

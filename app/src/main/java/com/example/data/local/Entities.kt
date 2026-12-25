@@ -1,6 +1,7 @@
 package com.example.data.local
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 @Entity(tableName = "projects")
@@ -29,4 +30,15 @@ data class VersionEntity(
     val label: String,
     val createdAt: Long,
     val snapshotJson: String
+)
+
+@Entity(
+    tableName = "document_pages",
+    primaryKeys = ["projectId", "pageIndex"],
+    indices = [Index(value = ["projectId"])]
+)
+data class DocumentPageEntity(
+    val projectId: String,
+    val pageIndex: Int,
+    val pageJson: String
 )
