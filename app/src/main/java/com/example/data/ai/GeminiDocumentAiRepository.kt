@@ -45,6 +45,7 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
     }
 
     private val http = OkHttpClient.Builder()
+        .dns(GeminiApiDns())
         .connectTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(90, TimeUnit.SECONDS)
         .readTimeout(150, TimeUnit.SECONDS)

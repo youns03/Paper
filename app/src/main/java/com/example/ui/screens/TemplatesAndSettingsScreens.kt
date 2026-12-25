@@ -390,6 +390,10 @@ private fun GeminiApiSettingsCard(
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
+                "يقدّم التطبيق اتصال IPv4 إلى Gemini عندما يتوفر، ويحتفظ بعناوين IPv6 كخيار احتياطي أو عند استخدام شبكة IPv6 فقط.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
                 "المفتاح مشفر في التخزين المحلي بمفتاح Android Keystore، لكنه يظل سرًا على جهازك وليس مناسبًا لمشاركته مع الآخرين. لا ترسله لأي شخص.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
             )
