@@ -151,7 +151,14 @@ class OnDeviceDocumentAiRepository(
                 .filter { it.type != BlockType.IMAGE }
                 .joinToString(" ") { it.rawOcrText.ifBlank { it.text } }
             val combinedTextIntegrity = OcrTextIntegrity.inspect(combinedPageText)
-            val requiresSourceFallback = combinedTextIntegrity.needsReview || blocks.any { block ->
+            val textBlocks = blocks.filter { it.type != BlockType.IMAGE }
+            val needsReviewRatio = textBlocks.count {
+                it.verificationStatus == VerificationStatus.NEEDS_REVIEW ||
+                    it.verificationStatus == VerificationStatus.UNREADABLE
+            }.toFloat() / textBlocks.size.coerceAtLeast(1)
+            val needsPageReviewFallback = textBlocks.isNotEmpty() && needsReviewRatio >= 0.65f
+            val requiresSourceFallback = combinedTextIntegrity.needsReview ||
+                needsPageReviewFallback || blocks.any { block ->
                 val suspiciousTable = block.type == BlockType.TABLE &&
                     OcrTextIntegrity.inspect(
                         block.tableData?.rows?.flatten()?.joinToString(" ").orEmpty(),
