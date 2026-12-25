@@ -49,6 +49,12 @@ object DocumentExporter {
         // Never emit corrupt OCR or invalid geometry as if it were a finished document.
         // The guard substitutes the original page image when safe editable text is unavailable.
         val safeDocument = DocumentExportGuard.prepare(document)
+        if (settings.format != ExportFormat.PDF && safeDocument.pages != document.pages) {
+            throw IllegalStateException(
+                "تحتوي بعض الصفحات على OCR أو تخطيط غير موثوق. تم حفظها كصور أصلية لمنع فقدان المحتوى؛ " +
+                    "صدّر PDF للحفاظ على الصفحات كاملة، ثم راجعها قبل إنشاء صيغة قابلة للتحرير."
+            )
+        }
         val exportsDir = File(context.filesDir, "exports").apply { mkdirs() }
         val safeBase = document.metadata.title
             .replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_")
