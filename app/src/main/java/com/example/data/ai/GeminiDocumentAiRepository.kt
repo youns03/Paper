@@ -389,21 +389,21 @@ class GeminiDocumentAiRepository(private val apiKeyProvider: () -> String) : Doc
     }
 
     private class GeminiHttpException(
-        val status:Int, retryAfter:String?, body:String
-    ):Exception() {
-        private val detail=runCatching { JSONObject(body).optJSONObject("error")?.optString("message").orEmpty() }.getOrDefault("")
-        val retryable=status==429 || status in setOf(500,502,503,504)
-        val quotaExhausted=status==429 && (detail.contains("per day",true) || detail.contains("daily",true) ||
-            (detail.contains("quota",true) && detail.contains("limit",true)))
-        val retryDelayMs=retryAfter?.toLongOrNull()?.coerceIn(1,30)?.times(1000L)
-        fun userMessage():String=when(status) {
-            400 -> "رفض Gemini الطلب (400). تحقق من الطلب أو إعدادات النموذج. $detail".trim()
-            401,403 -> "مفتاح Gemini غير صالح أو لا يملك صلاحية استخدام النموذج. $detail".trim()
-            404 -> "النموذج المطلوب غير متاح لهذا المفتاح أو المشروع. $detail".trim()
-            429 -> if (quotaExhausted) "تم بلوغ حصة Gemini. انتظر تجددها ثم استأنف من آخر صفحة محفوظة. $detail".trim()
-                else "طلبات Gemini كثيرة حاليًا. سيحاول التطبيق مجددًا ويمكن استئناف المعالجة لاحقًا. $detail".trim()
-            500,502,503,504 -> "خدمة Gemini مشغولة أو غير متاحة مؤقتًا. أعد المحاولة لاحقًا. $detail".trim()
-            else -> "فشل طلب Gemini (HTTP $status). $detail".trim()
-        }
+        val status: Int,
+        retryAfter: String?,
+        body: String
+    ) : Exception() {
+        private val errorObject = runCatching {
+            JSONObject(body).optJSONObject("error")
+        }.getOrNull()
+        private val detail = errorObject?.optString("message").orEmpty()
+        private val apiStatus = errorObject?.optString("status").orEmpty()
+        private val failure = GeminiApiErrorClassifier.classify(status, apiStatus, detail)
+
+        val retryable: Boolean = failure.retryable
+        val quotaExhausted: Boolean = failure.quotaExhausted
+        val retryDelayMs: Long? = retryAfter?.toLongOrNull()?.coerceIn(1, 30)?.times(1000L)
+
+        fun userMessage(): String = failure.message
     }
 }
