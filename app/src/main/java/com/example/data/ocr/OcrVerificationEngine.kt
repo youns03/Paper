@@ -91,6 +91,13 @@ object OcrVerificationEngine {
         val chosenPost = ArabicTextPostProcessor.process(bestSingle.text, isTableCell)
         reasons += chosenPost.riskFlags
 
+        val textIntegrity = OcrTextIntegrity.inspect(bestSingle.text, isTableCell)
+        reasons += textIntegrity.reasons
+        if (textIntegrity.needsReview) {
+            // A high engine confidence cannot override structurally implausible OCR text.
+            calibrated = minOf(calibrated, 0.58f)
+        }
+
         if (otherEngine != null && otherEngine.text.isNotBlank() && bestSingle.text.isNotBlank()) {
             val similarity = OcrEvaluationMetrics.textSimilarity(bestSingle.text, otherEngine.text)
             val primaryNums = ArabicTextPostProcessor.extractNumbersAndDates(bestSingle.text)
@@ -132,8 +139,10 @@ object OcrVerificationEngine {
 
         val status = when {
             bestSingle.text.isBlank() && !imageQuality.isBlank -> VerificationStatus.UNREADABLE
+            textIntegrity.unreadable -> VerificationStatus.UNREADABLE
             calibrated < UNREADABLE_CONFIDENCE_THRESHOLD || (imageQuality.isBlurry && bestSingle.confidence < 0.50f) ->
                 VerificationStatus.UNREADABLE
+            textIntegrity.needsReview -> VerificationStatus.NEEDS_REVIEW
             reasons.any { it.contains("اختلاف") || it.contains("ضبابية") || it.contains("أحرف غير قابلة") } ->
                 VerificationStatus.NEEDS_REVIEW
             calibrated < HIGH_CONFIDENCE_THRESHOLD -> VerificationStatus.NEEDS_REVIEW
