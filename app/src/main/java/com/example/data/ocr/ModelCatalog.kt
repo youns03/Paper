@@ -45,6 +45,13 @@ data class InstalledModelStatus(
  * Catalog of data-only OCR/layout model files stored permanently in app-private storage.
  * No executable code (.so/.dex/.jar/.py) is ever downloaded at runtime (Google Play DCL compliant).
  */
+/**
+ * Canonical Tesseract language selection shared by readiness checks and initialization.
+ * An empty selection intentionally means Arabic, matching the document-processing default.
+ */
+internal fun normalizeTesseractLanguageCodes(requestedLanguages: List<String>): List<String> =
+    requestedLanguages.map { ModelCatalog.tesseractLangCode(it) }.distinct().ifEmpty { listOf("ara") }
+
 object ModelCatalog {
 
     val tessAraBest = OnDeviceModelSpec(
