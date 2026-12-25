@@ -40,3 +40,8 @@
 ```
 
 تظل اختبارات Backend الموجودة منفصلة عن مسار تشغيل Android المحلي، ولا تعتبر نجاحها إثباتًا لاكتمال OCR داخل الهاتف.
+
+
+## Current migration work
+
+The Android processing worker and ViewModel no longer instantiate or call the legacy backend provider. The worker also no longer creates a network monitor; model downloads remain a separate optional network operation. This is an intermediate cleanup, not a claim that every legacy backend source file or every advanced local AI capability has been removed or completed. See [the verified architecture audit](docs/local-only-implementation-audit-ar.md) for remaining gaps and acceptance criteria.
