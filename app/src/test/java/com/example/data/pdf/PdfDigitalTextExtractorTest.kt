@@ -28,9 +28,11 @@ class PdfDigitalTextExtractorTest {
     }
 
     @Test
-    fun requiresAtLeastSixteenMeaningfulCharacters() {
-        assertFalse(PdfDigitalTextExtractor.hasUsableText(listOf(block("123456789012345"))))
-        assertTrue(PdfDigitalTextExtractor.hasUsableText(listOf(block("1234567890123456"))))
+    fun acceptsShortButMeaningfulDigitalTextLayers() {
+        assertFalse(PdfDigitalTextExtractor.hasUsableText(listOf(block("1"))))
+        assertTrue(PdfDigitalTextExtractor.hasUsableText(listOf(block("12"))))
+        assertTrue(PdfDigitalTextExtractor.hasUsableText(listOf(block("نعم"))))
+        assertTrue(PdfDigitalTextExtractor.hasUsableText(listOf(block("A1"))))
     }
 
     @Test
