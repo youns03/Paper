@@ -9,7 +9,7 @@
 - Kotlin وJetpack Compose وRoom وDataStore وWorkManager.
 - PDF: PdfBox-Android وPdfRenderer لاستخراج النص الرقمي وتصوير الصفحات محليًا.
 - تحسين الصور: ImageEnhancer.
-- OCR: Tesseract4Android وONNX Runtime مع محرك تعرف ONNX محلي.
+- OCR الإنتاجي الحالي: Tesseract4Android محليًا. محرك ONNX التجريبي غير مفعّل في مسار المعالجة حتى يكتمل تكامل الكشف والقص والتعرّف وترتيب العربية.
 - تحليل مناطق الصفحة ومعالجة عربية لاحقة والتحقق من الثقة.
 - تحرير وتصدير محلي إلى PDF وDOCX وHTML وMarkdown وJSON.
 - حفظ المشاريع والصفحات ونقاط الاستئناف محليًا.
