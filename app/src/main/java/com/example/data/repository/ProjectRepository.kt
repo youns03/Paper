@@ -568,7 +568,8 @@ class ProjectRepository(
                         try {
                             val pageBlocks = onDeviceRepo.analyzePageImage(
                                 imagePath = imgPath,
-                                selectedLanguages = doc.metadata.detectedLanguages
+                                selectedLanguages = doc.metadata.detectedLanguages,
+                                sourceImagePath = page.originalImagePath
                             ) { curRegion, totalRegions ->
                                 val base = (completedBefore + processedInRun).toFloat() / totalPageCount
                                 val inner = (curRegion.toFloat() / totalRegions.coerceAtLeast(1)) / totalPageCount
