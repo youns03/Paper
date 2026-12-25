@@ -93,8 +93,7 @@ class ModelStorageManager(
         // "best" is true only when every requested language uses tessdata_best.
         var usedBest = true
 
-        val normalizedLangs = requestedLangs.map { ModelCatalog.tesseractLangCode(it) }.distinct()
-        val candidates = if (normalizedLangs.isEmpty()) listOf("ara") else normalizedLangs
+        val candidates = normalizeTesseractLanguageCodes(requestedLangs)
 
         for (lang in candidates) {
             val bestSpec = when (lang) {
@@ -158,9 +157,7 @@ class ModelStorageManager(
     fun hasOnnxTable(): Boolean = isInstalled(ModelCatalog.onnxTableSla)
 
     fun missingTesseractLangs(requestedLangs: List<String>): List<String> =
-        requestedLangs
-            .map { ModelCatalog.tesseractLangCode(it) }
-            .distinct()
+        normalizeTesseractLanguageCodes(requestedLangs)
             .filter { lang -> resolveTesseractDirForLang(lang) == null }
 
     fun getAllStatuses(): List<InstalledModelStatus> = ModelCatalog.allModels.map { spec ->
