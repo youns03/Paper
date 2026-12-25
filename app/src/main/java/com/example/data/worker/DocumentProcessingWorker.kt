@@ -94,8 +94,7 @@ class DocumentProcessingWorker(
                 "sqlite_busy",
                 "disk i/o error",
                 "input/output error",
-                "interrupted system call",
-                "timed out"
+                "interrupted system call"
             )
             return transient.any { normalized.contains(it) }
         }
