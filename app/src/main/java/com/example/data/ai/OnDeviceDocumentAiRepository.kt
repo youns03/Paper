@@ -146,7 +146,13 @@ class OnDeviceDocumentAiRepository(
                 "لم يتم استخراج أي منطقة نصية من الصفحة. لم تُعلَن الصفحة مكتملة حتى لا يُفقد محتواها بصمت؛ تحقق من جودة الصورة ونموذج OCR ثم أعد المحاولة."
             }
             val requiresSourceFallback = blocks.any { block ->
+                val suspiciousTable = block.type == BlockType.TABLE &&
+                    OcrTextIntegrity.inspect(
+                        block.tableData?.rows?.flatten()?.joinToString(" ").orEmpty(),
+                        isTableCell = false
+                    ).needsReview
                 block.verificationStatus == VerificationStatus.UNREADABLE ||
+                    suspiciousTable ||
                     block.uncertaintyReasons.any { reason ->
                         reason.contains("تجزئة غير طبيعية") ||
                             reason.contains("نسبة مرتفعة من الرموز غير النصية")
