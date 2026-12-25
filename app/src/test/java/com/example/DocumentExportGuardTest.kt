@@ -134,6 +134,21 @@ class DocumentExportGuardTest {
     }
 
     @Test
+    fun detectsPageWideFragmentationAcrossHighConfidenceSingleLetterBlocks() {
+        val blocks = listOf("ا", "ب", "ت", "1", "7", "x", "y", "و", "4", "ع").mapIndexed { index, token ->
+            DocumentBlock(
+                text = token,
+                originalText = token,
+                readingOrder = index,
+                verificationStatus = VerificationStatus.HIGH_CONFIDENCE
+            )
+        }
+        val page = DocumentPage(blocks = blocks)
+
+        assertTrue(DocumentExportGuard.requiresOriginalPageFallback(page))
+    }
+
+    @Test
     fun keepsValidArabicTextPageEditable() {
         val page = DocumentPage(
             blocks = listOf(
