@@ -52,6 +52,16 @@ class DocumentProcessingRetryPolicyTest {
         )
     }
 
+
+    @Test
+    fun locationEligibilityFailureIsNotRetriedAutomatically() {
+        assertFalse(
+            DocumentProcessingWorker.isRetryableFailure(
+                "رفضت Google Gemini API الطلب بسبب قيد أهلية الموقع (FAILED_PRECONDITION)."
+            )
+        )
+    }
+
     @Test
     fun unsupportedModelIsNotRetriedAutomatically() {
         assertFalse(

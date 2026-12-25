@@ -56,7 +56,10 @@ class DocumentProcessingWorker(
                 "النموذج المطلوب غير متاح",
                 "invalid api key",
                 "permission denied",
-                "daily quota"
+                "daily quota",
+                "أهلية الموقع",
+                "user location is not supported",
+                "failed_precondition"
             )
             if (permanent.any { normalized.contains(it) }) return false
 

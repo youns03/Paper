@@ -44,7 +44,7 @@ class GeminiApiErrorClassifierTest {
 
         assertFalse(failure.retryable)
         assertTrue(failure.quotaExhausted)
-        assertTrue(failure.message.contains("الحصة اليومية"))
+        assertTrue(failure.message.contains("حصة Gemini اليومية"))
     }
 
     @Test
