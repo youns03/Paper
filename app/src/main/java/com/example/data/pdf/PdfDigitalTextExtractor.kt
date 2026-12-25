@@ -58,7 +58,9 @@ object PdfDigitalTextExtractor {
     }
 
     internal fun hasUsableText(blocks: List<DocumentBlock>): Boolean {
-        val count = blocks.sumOf { block -> block.text.count { !it.isWhitespace() } }
+        // Count letters and digits only: punctuation-only PDF artifacts are not a usable text layer.
+        // Unicode-aware Char helpers include Arabic letters and Arabic-Indic digits.
+        val count = blocks.sumOf { block -> block.text.count { it.isLetterOrDigit() } }
         return count >= MIN_MEANINGFUL_CHARACTERS
     }
 
