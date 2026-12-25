@@ -4,7 +4,10 @@ import com.example.data.export.DocumentExportGuard
 import com.example.domain.model.BoundingBox
 import com.example.domain.model.DocumentBlock
 import com.example.domain.model.DocumentPage
+import com.example.domain.model.ProjectDocument
+import java.io.File
 import com.example.domain.model.VerificationStatus
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -53,6 +56,37 @@ class DocumentExportGuardTest {
         )
 
         assertTrue(DocumentExportGuard.requiresOriginalPageFallback(page))
+    }
+
+    @Test
+    fun prepareReplacesUnreadableOcrWithOriginalPageImage() {
+        val source = File.createTempFile("paper-source-page", ".jpg")
+        try {
+            source.writeBytes(byteArrayOf(1, 2, 3))
+            val document = ProjectDocument(
+                pages = listOf(
+                    DocumentPage(
+                        pageIndex = 2,
+                        originalImagePath = source.absolutePath,
+                        blocks = listOf(
+                            DocumentBlock(
+                                text = "رموز غير مقروءة",
+                                verificationStatus = VerificationStatus.UNREADABLE
+                            )
+                        )
+                    )
+                )
+            )
+
+            val prepared = DocumentExportGuard.prepare(document)
+            val fallback = prepared.pages.single().blocks.single()
+
+            assertEquals("on-device:page-fallback", fallback.sourceNote)
+            assertEquals(source.absolutePath, fallback.imagePath)
+            assertEquals(com.example.domain.model.BlockType.IMAGE, fallback.type)
+        } finally {
+            source.delete()
+        }
     }
 
     @Test
