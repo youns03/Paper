@@ -22,17 +22,18 @@ import java.io.File
 import kotlin.math.roundToInt
 
 /**
- * 100% on-device, offline multi-stage OCR & layout analysis repository.
+ * On-device, offline OCR and heuristic page-layout repository.
  *
- * Pipeline per scanned/mixed/table page:
- * 1. Structural layout analysis ([PageLayoutAnalyzer]) -> headers, columns (RTL-ordered),
- *    ruled tables with cell boundaries, headings, paragraphs, figures, footers.
- * 2. Focused region OCR via primary engine (PP-OCRv5 ONNX if installed, else Tesseract4Android).
- * 3. Automatic retry with adaptive local-contrast variant when confidence or image quality is low.
- * 4. Independent secondary engine cross-check when both ONNX and Tesseract are available.
- * 5. Calibrated uncertainty decision ([OcrVerificationEngine]) — never invents text or blindly
- *    trusts engine agreement on degraded scans.
- * 6. Safe Arabic post-processing ([ArabicTextPostProcessor]) preserving raw OCR text verbatim.
+ * Current production path:
+ * 1. [PageLayoutAnalyzer] estimates text bands, columns and ruled-table boundaries using
+ *    image geometry; it is not a trained document-layout detector.
+ * 2. Tesseract4Android performs OCR for the requested installed languages.
+ * 3. A local-contrast retry is attempted when confidence or image quality is low.
+ * 4. [OcrVerificationEngine] records uncertainty; it does not claim independent cross-engine
+ *    verification while the incomplete PP-OCRv5 ONNX pipeline remains disabled.
+ * 5. [ArabicTextPostProcessor] applies conservative post-processing while retaining raw OCR.
+ *
+ * Local rewriting and model-based layout/table understanding are not implemented here.
  */
 class OnDeviceDocumentAiRepository(
     context: Context,
