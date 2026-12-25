@@ -52,7 +52,7 @@ object OcrTextIntegrity {
         }
 
         if (!isTableCell) {
-            val tokens = Regex("""[\\p{L}\\p{N}]+""")
+            val tokens = Regex("""[\p{L}\p{N}]+""")
                 .findAll(text)
                 .map { it.value }
                 .toList()
