@@ -46,6 +46,9 @@ object DocumentExporter {
         settings: ExportSettings,
         documentJson: String
     ): ExportResult {
+        // Never emit corrupt OCR or invalid geometry as if it were a finished document.
+        // The guard substitutes the original page image when safe editable text is unavailable.
+        val safeDocument = DocumentExportGuard.prepare(document)
         val exportsDir = File(context.filesDir, "exports").apply { mkdirs() }
         val safeBase = document.metadata.title
             .replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_")
@@ -58,22 +61,22 @@ object DocumentExporter {
         val template = TemplateCatalog.byId(settings.templateId)
 
         val pageCount = when (settings.format) {
-            ExportFormat.PDF -> exportPdf(context, document, template, settings, outFile)
+            ExportFormat.PDF -> exportPdf(context, safeDocument, template, settings, outFile)
             ExportFormat.DOCX -> {
-                exportDocx(document, template, settings, outFile)
-                document.pages.size.coerceAtLeast(1)
+                exportDocx(safeDocument, template, settings, outFile)
+                safeDocument.pages.size.coerceAtLeast(1)
             }
             ExportFormat.HTML -> {
-                outFile.writeText(buildHtml(document, template, settings), Charsets.UTF_8)
-                document.pages.size.coerceAtLeast(1)
+                outFile.writeText(buildHtml(safeDocument, template, settings), Charsets.UTF_8)
+                safeDocument.pages.size.coerceAtLeast(1)
             }
             ExportFormat.MARKDOWN -> {
-                outFile.writeText(buildMarkdown(document), Charsets.UTF_8)
-                document.pages.size.coerceAtLeast(1)
+                outFile.writeText(buildMarkdown(safeDocument), Charsets.UTF_8)
+                safeDocument.pages.size.coerceAtLeast(1)
             }
             ExportFormat.JSON -> {
                 outFile.writeText(documentJson, Charsets.UTF_8)
-                document.pages.size.coerceAtLeast(1)
+                safeDocument.pages.size.coerceAtLeast(1)
             }
         }
 
@@ -217,7 +220,8 @@ object DocumentExporter {
 
                     BlockType.IMAGE -> {
                         val imagePath = block.imagePath
-                        if (settings.includeImages && !imagePath.isNullOrBlank() && File(imagePath).isFile) {
+                        if ((settings.includeImages || block.sourceNote == "on-device:page-fallback") &&
+                            !imagePath.isNullOrBlank() && File(imagePath).isFile) {
                             val bitmap = BitmapFactory.decodeFile(imagePath)
                             if (bitmap != null) {
                                 val scale = minOf(
@@ -509,14 +513,26 @@ object DocumentExporter {
 
                 BlockType.IMAGE -> {
                     val imgPath = block.imagePath
-                    if (settings.includeImages && !imgPath.isNullOrBlank() && File(imgPath).exists()) {
+                    val isPageFallback = block.sourceNote == "on-device:page-fallback"
+                    if ((settings.includeImages || isPageFallback) &&
+                        !imgPath.isNullOrBlank() && File(imgPath).isFile) {
                         val bmp = BitmapFactory.decodeFile(imgPath)
                         if (bmp != null) {
-                            val maxImgW = contentW.toFloat() * 0.85f
-                            val scale = maxImgW / bmp.width.coerceAtLeast(1)
-                            val drawW = (bmp.width * scale)
-                            val drawH = (bmp.height * scale).coerceAtMost(260f)
-                            if (cursorY + drawH + 24f > maxY) startNewPage()
+                            if (isPageFallback && cursorY > margin + headerSpace + 20f) startNewPage()
+                            val maxImgW = contentW.toFloat() * if (isPageFallback) 1f else 0.85f
+                            val maxImgH = if (isPageFallback) {
+                                (maxY - cursorY).coerceAtLeast(100f)
+                            } else {
+                                260f
+                            }
+                            // Keep the source aspect ratio. The old height-only clamp distorted scans.
+                            val scale = minOf(
+                                maxImgW / bmp.width.coerceAtLeast(1),
+                                maxImgH / bmp.height.coerceAtLeast(1)
+                            )
+                            val drawW = bmp.width * scale
+                            val drawH = bmp.height * scale
+                            if (cursorY + drawH + 24f > maxY && !isPageFallback) startNewPage()
                             val x = margin + (contentW - drawW) / 2f
                             val dst = RectF(x, cursorY, x + drawW, cursorY + drawH)
                             val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
