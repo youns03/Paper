@@ -43,21 +43,13 @@ class OnDeviceDocumentAiRepository(
     private val onnxEngine = OnnxPaddleOcrEngine(modelStorage)
 
     override val isLiveAiConnected: Boolean
-        get() = modelStorage.hasAnyTesseractModel() ||
-            modelStorage.hasOnnxArabicRecognition() ||
-            modelStorage.hasOnnxLatinRecognition()
+        get() = modelStorage.hasAnyTesseractModel()
 
     override val statusNotice: String
-        get() = when {
-            (modelStorage.hasOnnxArabicRecognition() || modelStorage.hasOnnxLatinRecognition()) &&
-                modelStorage.hasAnyTesseractModel() ->
-                "وضع العمل المحلي المزدوج جاهز (PP-OCRv5 ONNX + Tesseract) دون إنترنت."
-            modelStorage.hasOnnxArabicRecognition() || modelStorage.hasOnnxLatinRecognition() ->
-                "محرك PP-OCRv5 ONNX المحلي جاهز. يُنصح بتنزيل Tesseract كمحرك تحقق ثانٍ."
-            modelStorage.hasAnyTesseractModel() ->
-                "محرك Tesseract المحلي جاهز دون إنترنت. استورد نماذج ONNX للمقارنة المزدوجة."
-            else ->
-                "لا توجد نماذج OCR محلية مثبّتة بعد. نزّل نماذج Tesseract من الإعدادات للعمل دون إنترنت."
+        get() = if (modelStorage.hasAnyTesseractModel()) {
+            "محرك Tesseract المحلي جاهز دون إنترنت. دعم ONNX التجريبي غير مفعّل حتى يكتمل كشف النصوص واختبار المسار الكامل."
+        } else {
+            "لا توجد نماذج OCR محلية مكتملة مثبتة بعد. نزّل نماذج Tesseract المطلوبة من الإعدادات للعمل دون إنترنت."
         }
 
     fun hasReadyEngineFor(languages: List<String>): Boolean =
