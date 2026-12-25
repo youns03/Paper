@@ -79,13 +79,18 @@ object DocumentExportGuard {
             if (block.verificationStatus == VerificationStatus.UNREADABLE) {
                 true
             } else if (block.type == BlockType.IMAGE) {
-                false
+                block.imagePath.isNullOrBlank() ||
+                    !File(block.imagePath).isFile || File(block.imagePath).length() <= 0L
             } else if (block.type == BlockType.TABLE) {
                 val rows = block.tableData?.rows
                 if (rows.isNullOrEmpty()) {
                     true
                 } else {
-                    OcrTextIntegrity.inspect(rows.flatten().joinToString(" "), isTableCell = false).needsReview
+                    val tableIntegrity = OcrTextIntegrity.inspect(
+                        rows.flatten().joinToString(" "),
+                        isTableCell = false
+                    )
+                    tableIntegrity.needsReview || tableIntegrity.unreadable
                 }
             } else {
                 val sourceText = block.rawOcrText.ifBlank { block.originalText.ifBlank { block.text } }
