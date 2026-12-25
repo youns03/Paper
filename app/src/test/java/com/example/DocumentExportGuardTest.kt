@@ -103,6 +103,37 @@ class DocumentExportGuardTest {
     }
 
     @Test
+    fun fallsBackWhenImageBlockHasMissingAsset() {
+        val page = DocumentPage(
+            blocks = listOf(
+                DocumentBlock(
+                    type = com.example.domain.model.BlockType.IMAGE,
+                    imagePath = "/missing/paper-image.png"
+                )
+            )
+        )
+
+        assertTrue(DocumentExportGuard.requiresOriginalPageFallback(page))
+    }
+
+    @Test
+    fun fallsBackWhenTableHasNoRecognizedCellText() {
+        val page = DocumentPage(
+            blocks = listOf(
+                DocumentBlock(
+                    type = com.example.domain.model.BlockType.TABLE,
+                    tableData = com.example.domain.model.TableData(
+                        rows = listOf(listOf("", ""), listOf("", ""))
+                    ),
+                    verificationStatus = VerificationStatus.NEEDS_REVIEW
+                )
+            )
+        )
+
+        assertTrue(DocumentExportGuard.requiresOriginalPageFallback(page))
+    }
+
+    @Test
     fun keepsValidArabicTextPageEditable() {
         val page = DocumentPage(
             blocks = listOf(
