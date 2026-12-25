@@ -19,6 +19,18 @@ import java.util.concurrent.TimeUnit
  *
  * Strictly handles data files only (.traineddata, .onnx, .txt) — never executable code.
  */
+/**
+ * Tesseract must not be reported ready when only a subset of a requested multilingual
+ * document can be recognized. Empty language selection preserves the Arabic default.
+ */
+internal fun hasCompleteTesseractLanguageCoverage(
+    requestedLanguages: List<String>,
+    resolvedLanguages: Set<String>
+): Boolean {
+    val required = requestedLanguages.distinct().ifEmpty { listOf("ara") }
+    return required.all { it in resolvedLanguages }
+}
+
 class ModelStorageManager(
     private val context: Context,
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -108,7 +120,9 @@ class ModelStorageManager(
             resolvedLangs += lang
         }
 
-        if (resolvedLangs.isEmpty()) return null
+        // A multilingual request is an all-or-nothing contract: returning a partial
+        // language expression silently drops words from every missing language.
+        if (!hasCompleteTesseractLanguageCoverage(candidates, resolvedLangs.toSet())) return null
         return Triple(runtimeRoot.absolutePath, resolvedLangs.joinToString("+"), usedBest)
     }
 
