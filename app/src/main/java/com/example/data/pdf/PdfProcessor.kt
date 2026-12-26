@@ -196,7 +196,7 @@ object PdfProcessor {
         pdfPath: String,
         outputDir: File,
         pageIndex: Int,
-        maxWidthPx: Int = 1080
+        maxWidthPx: Int = 1800
     ): RenderedPageResult {
         val file = File(pdfPath)
         ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
@@ -218,7 +218,7 @@ object PdfProcessor {
         pdfPath: String,
         outputDir: File,
         pageCount: Int,
-        maxWidthPx: Int = 1080,
+        maxWidthPx: Int = 1800,
         onPageRendered: (RenderedPageResult) -> Unit = {}
     ): List<RenderedPageResult> {
         val results = ArrayList<RenderedPageResult>(pageCount.coerceAtLeast(0))
@@ -245,7 +245,7 @@ object PdfProcessor {
         maxWidthPx: Int
     ): RenderedPageResult {
         val scale = maxWidthPx.toFloat() / page.width.coerceAtLeast(1)
-        val renderW = max(360, min(1400, (page.width * scale).toInt()))
+        val renderW = max(360, min(2200, (page.width * scale).toInt()))
         val renderH = max(480, (page.height * (renderW.toFloat() / page.width.coerceAtLeast(1))).toInt())
         val bitmap = Bitmap.createBitmap(renderW, renderH, Bitmap.Config.ARGB_8888)
         try {
@@ -255,7 +255,7 @@ object PdfProcessor {
 
             val outFile = File(outputDir, "original_page_$pageIndex.jpg")
             FileOutputStream(outFile).use { stream ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 92, stream)
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 95, stream)
             }
 
             val classification = classifyBitmap(bitmap)
@@ -281,53 +281,42 @@ object PdfProcessor {
     private fun classifyBitmap(bitmap: Bitmap): Triple<PageType, Float, Float> {
         val w = bitmap.width
         val h = bitmap.height
-        val stepX = max(1, w / 160)
-        val stepY = max(1, h / 200)
+        val sampleW = max(40, min(240, w))
+        val sampleH = max(40, min(320, h))
+        val scaled = if (sampleW == w && sampleH == h) bitmap else {
+            Bitmap.createScaledBitmap(bitmap, sampleW, sampleH, true)
+        }
+        val pixels = IntArray(sampleW * sampleH)
+        scaled.getPixels(pixels, 0, sampleW, 0, 0, sampleW, sampleH)
+        if (scaled !== bitmap) scaled.recycle()
 
         var darkCount = 0
         var coloredCount = 0
-        var total = 0
-        val rowDark = IntArray(h / stepY + 1)
-        val colDark = IntArray(w / stepX + 1)
-        val rowPixels = IntArray(w)
-
-        var gy = 0
-        var y = 0
-        while (y < h && gy < rowDark.size) {
-            bitmap.getPixels(rowPixels, 0, w, 0, y, w, 1)
-            var gx = 0
-            var x = 0
-            while (x < w && gx < colDark.size) {
-                val p = rowPixels[x]
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                val lum = (r * 77 + g * 150 + b * 29) shr 8
-                val chroma = max(abs(r - g), max(abs(g - b), abs(r - b)))
-                if (lum < 185) {
-                    darkCount++
-                    rowDark[gy]++
-                    colDark[gx]++
-                }
-                if (chroma > 35 && lum < 235) {
-                    coloredCount++
-                }
-                total++
-                x += stepX
-                gx++
+        val dark = BooleanArray(sampleW * sampleH)
+        for (i in pixels.indices) {
+            val p = pixels[i]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            val lum = (r * 77 + g * 150 + b * 29) shr 8
+            val chroma = max(abs(r - g), max(abs(g - b), abs(r - b)))
+            if (lum < 185) {
+                darkCount++
+                dark[i] = true
             }
-            y += stepY
-            gy++
+            if (chroma > 35 && lum < 235) {
+                coloredCount++
+            }
         }
 
-        val inkDensity = darkCount.toFloat() / total.coerceAtLeast(1)
-        val colorRatio = coloredCount.toFloat() / total.coerceAtLeast(1)
-        val hLines = rowDark.count { it > (colDark.size * 0.45f) }
-        val vLines = colDark.count { it > (rowDark.size * 0.30f) }
-        val tableScore = ((hLines * 0.12f) + (vLines * 0.15f)).coerceIn(0f, 1f)
+        val total = pixels.size.coerceAtLeast(1)
+        val inkDensity = darkCount.toFloat() / total
+        val colorRatio = coloredCount.toFloat() / total
+        val realTables = com.example.data.ocr.PageLayoutAnalyzer.detectRuledTablesPure(dark, sampleW, sampleH)
+        val tableScore = if (realTables.isNotEmpty()) (0.65f + realTables.size * 0.15f).coerceAtMost(1f) else 0f
 
         val type = when {
-            tableScore >= 0.48f -> PageType.TABLE_HEAVY
+            realTables.isNotEmpty() -> PageType.TABLE_HEAVY
             colorRatio >= 0.16f && inkDensity >= 0.18f -> PageType.DIAGRAM_CHART
             inkDensity > 0.30f -> PageType.SCANNED_IMAGE
             colorRatio >= 0.05f -> PageType.MIXED

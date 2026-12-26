@@ -412,8 +412,9 @@ class ProjectRepository(
             ) { rendered ->
                 val rawDigitalBlocks = localTextByPage[rendered.pageIndex].orEmpty()
                     .map { it.copy(sourcePageIndex = rendered.pageIndex) }
+                val digitalQuality = PdfDigitalTextExtractor.assessQuality(rawDigitalBlocks, rendered.inkDensity)
                 val hasAnyDigital = PdfDigitalTextExtractor.hasAnySelectableText(rawDigitalBlocks)
-                val hasStrongDigital = PdfDigitalTextExtractor.hasUsableText(rawDigitalBlocks)
+                val hasStrongDigital = digitalQuality.isReliable
                 val isBlankPage = !hasAnyDigital &&
                     PdfDigitalTextExtractor.isEffectivelyBlankPage(rendered.inkDensity)
 
@@ -565,11 +566,12 @@ class ProjectRepository(
             saveDocument(doc, status = "PROCESSING")
         }
 
+        val qualityByPage = mutableMapOf<Int, ImageQualityMetrics>()
+
         // Stage 3: Real Pixel-Level Image Enhancement
         if (startIndex <= 2) {
             val t0 = System.currentTimeMillis()
             updateStage(StageId.ENHANCE_IMAGES, StageStatus.RUNNING, 0.1f, "تحسين التباين وإزالة الظلال وتوضيح الحروف...")
-            val qualityByPage = mutableMapOf<Int, ImageQualityMetrics>()
             val enhancedPages = doc.pages.mapIndexed { idx, page ->
                 val srcPath = page.originalImagePath
                 val existingEnhanced = page.enhancedImagePath
@@ -673,11 +675,17 @@ class ProjectRepository(
                 }
 
                 onDeviceRepo != null && onDeviceRepo.hasReadyEngineFor(doc.metadata.detectedLanguages) -> {
+                    val activeEngineLabel = when {
+                        onDeviceRepo.modelStorage.hasOnnxAnyRecognition() &&
+                            onDeviceRepo.modelStorage.hasAnyTesseractModel() -> "PP-OCRv5 + Tesseract"
+                        onDeviceRepo.modelStorage.hasOnnxAnyRecognition() -> "PP-OCRv5 ONNX"
+                        else -> "Tesseract"
+                    }
                     updateStage(
                         StageId.OCR_LAYOUT,
                         StageStatus.RUNNING,
                         realFraction.coerceAtLeast(0.02f),
-                        "جارٍ تحليل التخطيط والتعرّف محليًا عبر Tesseract دون إنترنت..."
+                        "جارٍ تحليل التخطيط والتعرّف محليًا عبر $activeEngineLabel دون إنترنت..."
                     )
                     var processedInRun = 0
                     val updatedPages = doc.pages.toMutableList()
@@ -704,7 +712,8 @@ class ProjectRepository(
                                 imagePath = imgPath,
                                 selectedLanguages = doc.metadata.detectedLanguages,
                                 pageIndex = page.pageIndex,
-                                figuresOutputDir = figuresDir
+                                figuresOutputDir = figuresDir,
+                                imageQualityHint = qualityByPage[page.pageIndex]
                             ) { curRegion, totalRegions ->
                                 val base = (completedBefore + processedInRun).toFloat() / totalPageCount
                                 val inner = (curRegion.toFloat() / totalRegions.coerceAtLeast(1)) / totalPageCount
@@ -1119,7 +1128,8 @@ class ProjectRepository(
         } else {
             page.blocks.filter { it.engineSource == "pdfbox-digital" }
         }
-        val (finalBlocks, source, hasOverlap) = when {
+        val preservedEdited = page.blocks.filter { it.userEdited }
+        val nonEditedMerged = when {
             existingDigital.isNotEmpty() && overrideMode == ExtractionMode.FULL_PAGE_OCR -> {
                 val m = HybridContentMerger.compareFullPage(existingDigital, ocrBlocks, page.pageIndex, primaryIsRtl)
                 Triple(m.blocks, ExtractionSource.HYBRID_MERGED, m.hasUnresolvedOverlap)
@@ -1129,6 +1139,14 @@ class ProjectRepository(
                 Triple(m.blocks, ExtractionSource.HYBRID_MERGED, m.hasUnresolvedOverlap)
             }
             else -> Triple(HybridContentMerger.sortReadingOrder(ocrBlocks, primaryIsRtl), ExtractionSource.OCR_LOCAL, false)
+        }
+        val (mergedBlocks, source, hasOverlap) = nonEditedMerged
+        val finalBlocks = if (preservedEdited.isEmpty()) {
+            mergedBlocks
+        } else {
+            val editedIds = preservedEdited.map { it.id }.toSet()
+            val kept = mergedBlocks.filterNot { it.id in editedIds }
+            HybridContentMerger.sortReadingOrder(kept + preservedEdited, primaryIsRtl)
         }
         val hasText = finalBlocks.any { block ->
             when (block.type) {

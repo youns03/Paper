@@ -102,6 +102,13 @@ object ArabicTextPostProcessor {
         if (containsMixedDigitScripts(normalized)) {
             riskFlags += "مزج بين الأرقام الهندية والعربية داخل نفس السطر"
         }
+        val unicodeCheck = ArabicUnicodeOrderValidator.validateText(normalized, direction)
+        if (unicodeCheck.hasIntraWordScriptMixing) {
+            riskFlags += "مزج حروف عربية ولاتينية داخل نفس الكلمة — تحقّق من التقطيع"
+        }
+        if (unicodeCheck.hasOrphanedDiacritics) {
+            riskFlags += "علامة تشكيل منفصلة أو يتيمة — مؤشر خطأ ترتيب RTL"
+        }
 
         // Generate a conservative, user-reviewable suggestion ONLY for prose (never tables).
         val suggestion = if (isTableCell) {

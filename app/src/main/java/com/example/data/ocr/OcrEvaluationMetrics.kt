@@ -6,6 +6,7 @@ data class OcrBenchmarkReport(
     val cer: Float,
     val wer: Float,
     val numericAccuracy: Float,
+    val missingWordRatio: Float = 0f,
     val tableCellAccuracy: Float?,
     val layoutOrderAccuracy: Float?,
     val flaggedUncertaintyRatio: Float
@@ -33,6 +34,26 @@ object OcrEvaluationMetrics {
         if (refWords.isEmpty()) return if (hypWords.isEmpty()) 0f else 1f
         val dist = levenshtein(refWords, hypWords)
         return (dist.toFloat() / refWords.size).coerceAtLeast(0f)
+    }
+
+    /** Fraction of reference words missing from hypothesis (multiset recall complement). Lower is better. */
+    fun computeMissingWordRatio(reference: String, hypothesis: String): Float {
+        val refWords = normalizeForEval(reference).split(" ").filter { it.isNotEmpty() }
+        if (refWords.isEmpty()) return 0f
+        val hypCounts = mutableMapOf<String, Int>()
+        normalizeForEval(hypothesis).split(" ").filter { it.isNotEmpty() }.forEach { w ->
+            hypCounts[w] = (hypCounts[w] ?: 0) + 1
+        }
+        var missing = 0
+        for (rw in refWords) {
+            val remaining = hypCounts[rw] ?: 0
+            if (remaining > 0) {
+                hypCounts[rw] = remaining - 1
+            } else {
+                missing++
+            }
+        }
+        return (missing.toFloat() / refWords.size).coerceIn(0f, 1f)
     }
 
     /** Exact recall/preservation rate of numbers, amounts, and dates. Higher is better (1.0 = perfect). */
@@ -113,6 +134,7 @@ object OcrEvaluationMetrics {
         cer = computeCer(referenceText, hypothesisText),
         wer = computeWer(referenceText, hypothesisText),
         numericAccuracy = computeNumericAccuracy(referenceText, hypothesisText),
+        missingWordRatio = computeMissingWordRatio(referenceText, hypothesisText),
         tableCellAccuracy = if (referenceTable != null && hypothesisTable != null) {
             computeTableCellAccuracy(referenceTable, hypothesisTable)
         } else null,

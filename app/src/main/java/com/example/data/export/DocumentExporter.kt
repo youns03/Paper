@@ -48,8 +48,13 @@ object DocumentExporter {
         settings: ExportSettings,
         documentJson: String
     ): ExportResult {
-        // Hard guard: never export an incomplete or image-substituted FULL_TEXT_REFLOW document.
-        ExtractionCompletenessValidator.requireCanExport(document, document.reconstructionMode)
+        val effectiveMode = if (settings.format == ExportFormat.PDF) {
+            settings.exportModeOverride ?: document.reconstructionMode
+        } else {
+            document.reconstructionMode
+        }
+        // Hard guard: never export an empty, incomplete, or image-substituted document.
+        ExtractionCompletenessValidator.requireCanExport(document, effectiveMode)
 
         val exportsDir = File(context.filesDir, "exports").apply { mkdirs() }
         val safeBase = document.metadata.title
@@ -65,9 +70,44 @@ object DocumentExporter {
         var verification: ExportVerificationResult? = null
         val pageCount = when (settings.format) {
             ExportFormat.PDF -> {
-                val pages = exportPdf(context, document, template, settings, outFile)
-                verification = PdfExportVerifier.verify(context, outFile, document, pages)
-                pages
+                val tmpFile = File(exportsDir, "${fileName}.tmp")
+                if (tmpFile.exists()) tmpFile.delete()
+                try {
+                    val pages = PdfBoxArabicExporter.exportPdf(
+                        context = context,
+                        document = document,
+                        template = template,
+                        settings = settings,
+                        effectiveMode = effectiveMode,
+                        outFile = tmpFile
+                    )
+                    val engineLabel = if (effectiveMode == ReconstructionMode.PRESERVE_ORIGINAL) {
+                        "pdfbox-android:2.0.27.0 (overlay)"
+                    } else {
+                        "pdfbox-android:2.0.27.0 (reflow)"
+                    }
+                    val ver = PdfExportVerifier.verify(
+                        context = context,
+                        pdfFile = tmpFile,
+                        document = document,
+                        expectedOutputPages = pages,
+                        engineUsed = engineLabel
+                    )
+                    if (!ver.passed) {
+                        tmpFile.delete()
+                        throw ExportVerificationException(ver)
+                    }
+                    if (outFile.exists()) outFile.delete()
+                    if (!tmpFile.renameTo(outFile)) {
+                        tmpFile.copyTo(outFile, overwrite = true)
+                        tmpFile.delete()
+                    }
+                    verification = ver
+                    pages
+                } catch (err: Exception) {
+                    if (tmpFile.exists()) tmpFile.delete()
+                    throw err
+                }
             }
             ExportFormat.DOCX -> {
                 exportDocx(document, template, settings, outFile)

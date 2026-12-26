@@ -19,8 +19,10 @@ import com.example.data.ocr.OnDeviceDocumentAiRepository
 import com.example.data.local.AppDatabase
 import com.example.data.ocr.InstalledModelState
 import com.example.data.ocr.InstalledModelStatus
+import com.example.data.ocr.ModelBenchmarkSummary
 import com.example.data.ocr.ModelDownloadManager
 import com.example.data.ocr.ModelStorageManager
+import com.example.data.ocr.OnDeviceBenchmarkRunner
 import com.example.data.ocr.OnDeviceModelSpec
 import com.example.data.pdf.PdfInspectionResult
 import com.example.data.quality.QualityEngine
@@ -264,8 +266,17 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _exportResult = MutableStateFlow<ExportResult?>(null)
     val exportResult: StateFlow<ExportResult?> = _exportResult.asStateFlow()
+    private val _exportError = MutableStateFlow<String?>(null)
+    val exportError: StateFlow<String?> = _exportError.asStateFlow()
     private val _isExporting = MutableStateFlow(false)
     val isExporting: StateFlow<Boolean> = _isExporting.asStateFlow()
+
+    private val _benchmarkResults = MutableStateFlow<List<ModelBenchmarkSummary>>(emptyList())
+    val benchmarkResults: StateFlow<List<ModelBenchmarkSummary>> = _benchmarkResults.asStateFlow()
+    private val _isBenchmarking = MutableStateFlow(false)
+    val isBenchmarking: StateFlow<Boolean> = _isBenchmarking.asStateFlow()
+    private val _benchmarkProgress = MutableStateFlow("")
+    val benchmarkProgress: StateFlow<String> = _benchmarkProgress.asStateFlow()
 
     private val _bannerMessage = MutableStateFlow<String?>(null)
     val bannerMessage: StateFlow<String?> = _bannerMessage.asStateFlow()
@@ -784,7 +795,18 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
             val hasBlock = page.blocks.any { it.id == blockId }
             if (hasBlock) {
                 editedPageIndex = page.pageIndex
-                page.copy(blocks = page.blocks.map { if (it.id == blockId) transform(it) else it })
+                page.copy(
+                    blocks = page.blocks.map { existing ->
+                        if (existing.id == blockId) {
+                            val updated = transform(existing)
+                            if (updated.text != existing.text || updated.tableData != existing.tableData) {
+                                updated.copy(userEdited = true)
+                            } else {
+                                updated
+                            }
+                        } else existing
+                    }
+                )
             } else page
         }
         commitEdit(doc.copy(pages = newPages), editedPageIndex = editedPageIndex)
@@ -991,12 +1013,16 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isExporting.value = true
             _exportResult.value = null
+            _exportError.value = null
             runCatching {
                 repo.exportDocument(doc, settings)
             }.onSuccess { result ->
                 _exportResult.value = result
             }.onFailure { err ->
-                _bannerMessage.value = err.localizedMessage ?: "تعذّر إنشاء الملف"
+                val message = err.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "تعذّر إنشاء الملف"
+                _exportError.value = message
+                _bannerMessage.value = message
             }
             _isExporting.value = false
         }
@@ -1004,6 +1030,37 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearExportResult() {
         _exportResult.value = null
+        _exportError.value = null
+    }
+
+    fun runOcrBenchmark() {
+        if (_isBenchmarking.value) return
+        viewModelScope.launch {
+            _isBenchmarking.value = true
+            _benchmarkProgress.value = "تجهيز مجموعة الاختبار العربية المرجعية…"
+            try {
+                val results = withContext(Dispatchers.IO) {
+                    OnDeviceBenchmarkRunner.runInstalledEngines(
+                        context = getApplication(),
+                        modelStorage = modelStorage,
+                        onProgress = { msg -> _benchmarkProgress.value = msg }
+                    )
+                }
+                _benchmarkResults.value = results
+                _bannerMessage.value = if (results.isEmpty()) {
+                    "لا توجد نماذج OCR مثبّتة لقياس دقتها بعد."
+                } else {
+                    "اكتمل قياس دقة النماذج على الجهاز (${results.size} محرك)."
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                _bannerMessage.value = err.localizedMessage ?: "تعذّر تشغيل اختبار الدقة."
+            } finally {
+                _isBenchmarking.value = false
+                _benchmarkProgress.value = ""
+            }
+        }
     }
 
     fun reprocessSinglePage(pageIndex: Int, overrideMode: ExtractionMode = ExtractionMode.HYBRID) {

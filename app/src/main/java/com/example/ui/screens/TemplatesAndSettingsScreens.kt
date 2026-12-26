@@ -51,10 +51,15 @@ import android.net.Uri
 import com.example.core.i18n.AppStrings
 import com.example.core.prefs.UserPrefs
 import com.example.data.ai.BackendConnectionResult
+import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.ui.platform.testTag
 import com.example.data.ocr.InstalledModelStatus
+import com.example.data.ocr.ModelBenchmarkSummary
 import com.example.data.ocr.ModelPackSpec
 import com.example.data.ocr.OnDeviceModelSpec
 import com.example.data.ocr.StorageSpaceInfo
+import java.util.Locale
 import com.example.domain.model.AppLanguage
 import com.example.domain.model.ReconstructionMode
 import com.example.domain.model.TemplateCatalog
@@ -184,6 +189,10 @@ fun SettingsScreen(
     onRetryModel: (OnDeviceModelSpec) -> Unit = {},
     onImportModel: (OnDeviceModelSpec, Uri) -> Unit = { _, _ -> },
     onDeleteModel: (OnDeviceModelSpec) -> Unit = {},
+    benchmarkResults: List<ModelBenchmarkSummary> = emptyList(),
+    isBenchmarking: Boolean = false,
+    benchmarkProgress: String = "",
+    onRunBenchmark: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val auditRows = listOf(
@@ -225,6 +234,15 @@ fun SettingsScreen(
                         onDelete = onDeleteModel
                     )
                 }
+            }
+
+            item {
+                OnDeviceBenchmarkCard(
+                    results = benchmarkResults,
+                    isRunning = isBenchmarking,
+                    progressMessage = benchmarkProgress,
+                    onRun = onRunBenchmark
+                )
             }
 
             item {
@@ -495,6 +513,103 @@ private fun SelfHostedBackendSettingsCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = if (status.success) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OnDeviceBenchmarkCard(
+    results: List<ModelBenchmarkSummary>,
+    isRunning: Boolean,
+    progressMessage: String,
+    onRun: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth().testTag("benchmark_card"),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Speed,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp)
+                )
+                Text(
+                    text = "اختبار دقة النماذج على الجهاز (Benchmark)",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            Text(
+                text = "يقيس فعليًا على هاتفك: CER، WER، دقة الأرقام، الكلمات المفقودة، سرعة الصفحة، حجم النموذج، واستهلاك الذاكرة لكل محرك مثبّت بالتسلسل الآمن للذاكرة.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Button(
+                onClick = onRun,
+                enabled = !isRunning,
+                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("run_benchmark_button"),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                if (isRunning) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary
+                    )
+                    Spacer(Modifier.size(8.dp))
+                    Text(progressMessage.ifBlank { "جارٍ القياس…" }, maxLines = 1)
+                } else {
+                    Text("تشغيل القياس العربي الفعلي الآن")
+                }
+            }
+            if (results.isNotEmpty()) {
+                HorizontalDivider()
+                results.forEach { summary ->
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                    ) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(summary.engineLabelAr, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            val cerPct = String.format(Locale.US, "%.1f%%", summary.avgCer * 100f)
+                            val werPct = String.format(Locale.US, "%.1f%%", summary.avgWer * 100f)
+                            val numPct = String.format(Locale.US, "%.1f%%", summary.avgNumericAccuracy * 100f)
+                            val missPct = String.format(Locale.US, "%.1f%%", summary.avgMissingWordRatio * 100f)
+                            val sizeMb = String.format(Locale.US, "%.1f MB", summary.modelSizeBytes / (1024f * 1024f))
+                            val memMb = String.format(Locale.US, "%.1f MB", summary.peakHeapDeltaKb / 1024f)
+                            Text(
+                                text = "CER: $cerPct • WER: $werPct • دقة الأرقام: $numPct • كلمات مفقودة: $missPct",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "السرعة: ${summary.avgPageMs} ms/عينة • الحجم: $sizeMb • ذروة الذاكرة: +$memMb",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "نقاط القوة: ${summary.strengthsAr}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "القيود: ${summary.weaknessesAr}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
             }
         }
     }

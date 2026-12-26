@@ -14,7 +14,10 @@ data class OcrRegionResult(
     val confidence: Float,
     val wordConfidences: List<Float> = emptyList(),
     val durationMs: Long = 0L,
-    val warning: String? = null
+    val warning: String? = null,
+    val languageHint: String = "ar",
+    val preprocessingUsed: String = "original",
+    val heapDeltaKb: Long = 0L
 )
 
 /**

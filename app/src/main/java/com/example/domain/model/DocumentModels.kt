@@ -183,7 +183,9 @@ data class DocumentBlock(
     val imageQualityScore: Float = 1f,
     val isCroppedFigure: Boolean = false,
     val isFullPageFallback: Boolean = false,
-    val sourcePageIndex: Int = -1
+    val sourcePageIndex: Int = -1,
+    val userEdited: Boolean = false,
+    val tableEvidence: String? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -355,7 +357,8 @@ data class ExportSettings(
     val templateId: TemplateId = TemplateId.MODERN_PRO,
     val includeHeadersFooters: Boolean = true,
     val includePageNumbers: Boolean = true,
-    val includeImages: Boolean = true
+    val includeImages: Boolean = true,
+    val exportModeOverride: ReconstructionMode? = null
 )
 
 data class ExtractionCompletenessReport(
@@ -385,7 +388,11 @@ data class ExportVerificationResult(
     val expectedCharCount: Int,
     val coverageRatio: Float,
     val missingNumbers: List<String>,
-    val warnings: List<String>
+    val warnings: List<String>,
+    val arabicCharCount: Int = 0,
+    val expectedArabicCharCount: Int = 0,
+    val hasValidArabicText: Boolean = true,
+    val engineUsed: String = ""
 )
 
 data class ExportResult(

@@ -129,7 +129,11 @@ private fun WaraqStudioApp(
     val rewriteResult by vm.rewriteResult.collectAsStateWithLifecycle()
     val isRewriting by vm.isRewriting.collectAsStateWithLifecycle()
     val exportResult by vm.exportResult.collectAsStateWithLifecycle()
+    val exportError by vm.exportError.collectAsStateWithLifecycle()
     val isExporting by vm.isExporting.collectAsStateWithLifecycle()
+    val benchmarkResults by vm.benchmarkResults.collectAsStateWithLifecycle()
+    val isBenchmarking by vm.isBenchmarking.collectAsStateWithLifecycle()
+    val benchmarkProgress by vm.benchmarkProgress.collectAsStateWithLifecycle()
     val bannerMessage by vm.bannerMessage.collectAsStateWithLifecycle()
     val storageUsageBytes by vm.storageUsageBytes.collectAsStateWithLifecycle()
     val modelStatuses by vm.modelStatuses.collectAsStateWithLifecycle()
@@ -433,7 +437,11 @@ private fun WaraqStudioApp(
                                             onResumeModel = vm::resumeOnDeviceModel,
                                             onRetryModel = vm::retryOnDeviceModel,
                                             onImportModel = vm::importOnDeviceModel,
-                                            onDeleteModel = vm::deleteOnDeviceModel
+                                            onDeleteModel = vm::deleteOnDeviceModel,
+                                            benchmarkResults = benchmarkResults,
+                                            isBenchmarking = isBenchmarking,
+                                            benchmarkProgress = benchmarkProgress,
+                                            onRunBenchmark = vm::runOcrBenchmark
                                         )
 
                                         else -> Unit
@@ -470,7 +478,9 @@ private fun WaraqStudioApp(
                     ExportSheet(
                         strings = strings,
                         defaultTemplateId = activeDoc?.templateId ?: prefs.defaultTemplate,
+                        defaultReconstructionMode = activeDoc?.reconstructionMode ?: prefs.defaultMode,
                         exportResult = exportResult,
+                        exportError = exportError,
                         isExporting = isExporting,
                         onExport = vm::runExport,
                         onShare = { shareExport(it) },

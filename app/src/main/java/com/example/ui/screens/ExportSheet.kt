@@ -51,12 +51,17 @@ import com.example.ui.components.formatFileSize
 import com.example.ui.theme.StudioSuccess
 import com.example.ui.theme.StudioSuccessContainer
 
+import androidx.compose.material.icons.outlined.ErrorOutline
+import com.example.domain.model.ReconstructionMode
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ExportSheet(
     strings: AppStrings,
     defaultTemplateId: TemplateId,
+    defaultReconstructionMode: ReconstructionMode = ReconstructionMode.FULL_TEXT_REFLOW,
     exportResult: ExportResult?,
+    exportError: String? = null,
     isExporting: Boolean,
     onExport: (ExportSettings) -> Unit,
     onShare: (ExportResult) -> Unit,
@@ -69,6 +74,15 @@ fun ExportSheet(
     var headersFooters by remember { mutableStateOf(true) }
     var pageNumbers by remember { mutableStateOf(true) }
     var includeImages by remember { mutableStateOf(true) }
+    var pdfMode by remember(defaultReconstructionMode) {
+        mutableStateOf(
+            if (defaultReconstructionMode == ReconstructionMode.PRESERVE_ORIGINAL) {
+                ReconstructionMode.PRESERVE_ORIGINAL
+            } else {
+                ReconstructionMode.FULL_TEXT_REFLOW
+            }
+        )
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -115,6 +129,21 @@ fun ExportSheet(
             }
 
             if (format == ExportFormat.PDF) {
+                Text("وضع بناء PDF العربي", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = pdfMode == ReconstructionMode.FULL_TEXT_REFLOW,
+                        onClick = { pdfMode = ReconstructionMode.FULL_TEXT_REFLOW },
+                        label = { Text("إعادة بناء نصية منظّمة") },
+                        modifier = Modifier.testTag("export_mode_reflow")
+                    )
+                    FilterChip(
+                        selected = pdfMode == ReconstructionMode.PRESERVE_ORIGINAL,
+                        onClick = { pdfMode = ReconstructionMode.PRESERVE_ORIGINAL },
+                        label = { Text("الحفاظ على الصورة + نص مخفي") },
+                        modifier = Modifier.testTag("export_mode_overlay")
+                    )
+                }
                 Text(strings.qualityLabel, style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ExportQuality.entries.forEach { q ->
@@ -145,7 +174,8 @@ fun ExportSheet(
                             templateId = defaultTemplateId,
                             includeHeadersFooters = headersFooters,
                             includePageNumbers = pageNumbers,
-                            includeImages = includeImages
+                            includeImages = includeImages,
+                            exportModeOverride = if (format == ExportFormat.PDF) pdfMode else null
                         )
                     )
                 },
@@ -162,6 +192,46 @@ fun ExportSheet(
                     Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(strings.exportNow)
+                }
+            }
+
+            if (!exportError.isNullOrBlank()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth().testTag("export_error_card"),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.errorContainer
+                ) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                            Text("توقّف التصدير لحماية سلامة الملف", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onErrorContainer)
+                        }
+                        Text(
+                            text = exportError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                onExport(
+                                    ExportSettings(
+                                        format = format,
+                                        pageSize = pageSize,
+                                        quality = quality,
+                                        templateId = defaultTemplateId,
+                                        includeHeadersFooters = headersFooters,
+                                        includePageNumbers = pageNumbers,
+                                        includeImages = includeImages,
+                                        exportModeOverride = if (format == ExportFormat.PDF) pdfMode else null
+                                    )
+                                )
+                            },
+                            enabled = !isExporting,
+                            modifier = Modifier.fillMaxWidth().testTag("export_retry_button")
+                        ) {
+                            Text("إعادة المحاولة دون إعادة OCR")
+                        }
+                    }
                 }
             }
 
@@ -184,15 +254,25 @@ fun ExportSheet(
                         res.verification?.let { ver ->
                             val covPct = (ver.coverageRatio * 100).toInt().coerceIn(0, 150)
                             val verColor = if (ver.passed) StudioSuccess else MaterialTheme.colorScheme.error
+                            val arNote = if (ver.expectedArabicCharCount > 0) {
+                                " • حروف عربية ${ver.arabicCharCount}/${ver.expectedArabicCharCount}"
+                            } else ""
                             Text(
                                 text = if (ver.passed) {
-                                    "تم التحقق بعد التصدير: ${ver.outputPageCount} صفحة • تغطية النص القابل للبحث $covPct%"
+                                    "تم التحقق بعد التصدير: ${ver.outputPageCount} صفحة • تغطية $covPct%$arNote"
                                 } else {
-                                    "تحذير تحقق بعد التصدير: تغطية النص $covPct%"
+                                    "تحذير تحقق بعد التصدير: تغطية النص $covPct%$arNote"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = verColor
                             )
+                            if (ver.engineUsed.isNotBlank()) {
+                                Text(
+                                    text = "محرك التصدير: ${ver.engineUsed}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = verColor.copy(alpha = 0.85f)
+                                )
+                            }
                             ver.warnings.forEach { warn ->
                                 Text(
                                     text = "• $warn",

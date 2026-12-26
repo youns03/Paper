@@ -165,9 +165,27 @@ class OnnxPaddleOcrEngine(
 
         return ActiveModelRegistry.withModels(lockedIds) {
             runCatching {
+                val heapBeforeBytes = currentUsedHeapBytes()
                 val ortEnv = getOrCreateEnv()
                 val session = getOrCreateRecSession(ortEnv, recSpec, isArabicModel)
                 val dict = getOrLoadDict(dictSpec, isArabicModel)
+
+                if (!verifyOutputClassesMatchDict(recSpec, dict.size)) {
+                    return@runCatching OcrRegionResult(
+                        engineId = if (isArabicModel) "ppocrv5-ar-onnx" else "ppocrv5-latin-onnx",
+                        text = "",
+                        confidence = 0f,
+                        durationMs = SystemClock.elapsedRealtime() - startMs,
+                        warning = "عدم توافق أبعاد مخرجات ${recSpec.name} مع قاموس الأحرف (${dict.size}).",
+                        languageHint = if (isArabicModel) "ar" else "latin",
+                        preprocessingUsed = "validation-failed"
+                    )
+                }
+
+                // Memory safety: evict the unused recognition session if available heap is tight (< 64 MiB).
+                if (availableHeapMb() < 64L) {
+                    releaseUnusedRecSession(keepArabic = isArabicModel)
+                }
 
                 val crops = if (singleLine || bitmap.height <= 96) {
                     listOf(bitmap)
@@ -185,6 +203,7 @@ class OnnxPaddleOcrEngine(
 
                 val lines = mutableListOf<String>()
                 val lineConfs = mutableListOf<Float>()
+                var usedLatinFallback = false
                 try {
                     for (crop in crops) {
                         var (text, conf) = runSingleLineRecognition(ortEnv, session, crop, dict, isArabicModel)
@@ -193,12 +212,15 @@ class OnnxPaddleOcrEngine(
                         if (isArabicModel && latinInstalled && wantsLatin && (text.isBlank() || conf < 0.58f)) {
                             val latinSession = getOrCreateRecSession(ortEnv, ModelCatalog.onnxRecLatin, isArabic = false)
                             val latinDictLoaded = getOrLoadDict(ModelCatalog.onnxDictLatin, isArabic = false)
-                            val (latText, latConf) = runSingleLineRecognition(
-                                ortEnv, latinSession, crop, latinDictLoaded, isArabic = false
-                            )
-                            if (latText.isNotBlank() && latConf > conf + 0.08f) {
-                                text = latText
-                                conf = latConf
+                            if (verifyOutputClassesMatchDict(ModelCatalog.onnxRecLatin, latinDictLoaded.size)) {
+                                val (latText, latConf) = runSingleLineRecognition(
+                                    ortEnv, latinSession, crop, latinDictLoaded, isArabic = false
+                                )
+                                if (latText.isNotBlank() && latConf > conf + 0.08f) {
+                                    text = latText
+                                    conf = latConf
+                                    usedLatinFallback = true
+                                }
                             }
                         }
                         if (text.isNotBlank()) {
@@ -210,14 +232,26 @@ class OnnxPaddleOcrEngine(
                     crops.forEach { if (it !== bitmap) it.recycle() }
                 }
 
+                if (usedLatinFallback && availableHeapMb() < 64L) {
+                    releaseUnusedRecSession(keepArabic = true)
+                }
+
                 val joined = lines.joinToString("\n").trim()
                 val avgConf = if (lineConfs.isEmpty()) 0f else lineConfs.average().toFloat()
+                val heapDeltaKb = ((currentUsedHeapBytes() - heapBeforeBytes).coerceAtLeast(0L)) / 1024L
+                val detectedHint = ArabicUnicodeOrderValidator.detectRegionLanguage(
+                    joined,
+                    fallback = if (isArabicModel) "ar" else "en"
+                )
                 OcrRegionResult(
                     engineId = if (isArabicModel) "ppocrv5-ar-onnx" else "ppocrv5-latin-onnx",
                     text = joined,
                     confidence = if (joined.isBlank()) 0f else avgConf,
                     wordConfidences = lineConfs,
-                    durationMs = SystemClock.elapsedRealtime() - startMs
+                    durationMs = SystemClock.elapsedRealtime() - startMs,
+                    languageHint = detectedHint,
+                    preprocessingUsed = if (singleLine) "upscale+pad+bgr-line" else "det+upscale+pad+bgr",
+                    heapDeltaKb = heapDeltaKb
                 )
             }.getOrElse { error ->
                 OcrRegionResult(
@@ -225,7 +259,9 @@ class OnnxPaddleOcrEngine(
                     text = "",
                     confidence = 0f,
                     durationMs = SystemClock.elapsedRealtime() - startMs,
-                    warning = "تعذّر تشغيل ONNX محليًا: ${error.localizedMessage ?: error.javaClass.simpleName}"
+                    warning = "تعذّر تشغيل ONNX محليًا: ${error.localizedMessage ?: error.javaClass.simpleName}",
+                    languageHint = if (isArabicModel) "ar" else "en",
+                    preprocessingUsed = "error"
                 )
             }
         }
@@ -238,16 +274,23 @@ class OnnxPaddleOcrEngine(
         dict: List<String>,
         isArabic: Boolean
     ): Pair<String, Float> {
+        // Upscale tiny lines (table cells, footnotes) and pad margins so Arabic edge letters/dots
+        // and CTC blank transitions are never clipped during resize.
+        val upscaled = com.example.data.pdf.ImageEnhancer.upscaleCropIfSmall(crop, minHeightPx = 48, maxScale = 2.5f)
+        val padded = com.example.data.pdf.ImageEnhancer.padWithBackground(upscaled, padX = 8, padY = 4)
+        if (upscaled !== crop) upscaled.recycle()
+
         val targetH = 48
-        val aspect = crop.width.toFloat() / crop.height.coerceAtLeast(1)
+        val aspect = padded.width.toFloat() / padded.height.coerceAtLeast(1)
         val targetW = (targetH * aspect).toInt().coerceIn(32, 1280)
-        val resized = if (crop.width == targetW && crop.height == targetH) crop else {
-            Bitmap.createScaledBitmap(crop, targetW, targetH, true)
+        val resized = if (padded.width == targetW && padded.height == targetH) padded else {
+            Bitmap.createScaledBitmap(padded, targetW, targetH, true)
         }
 
         val pixels = IntArray(targetW * targetH)
         resized.getPixels(pixels, 0, targetW, 0, 0, targetW, targetH)
-        if (resized !== crop) resized.recycle()
+        if (resized !== padded) resized.recycle()
+        if (padded !== crop) padded.recycle()
 
         // Official PaddleOCR PP-OCRv5 rec normalization: BGR channel order, (pixel/255 - 0.5) / 0.5.
         val planeSize = targetW * targetH
@@ -367,11 +410,13 @@ class OnnxPaddleOcrEngine(
         internal fun reverseArabicPreservingLtrRuns(input: String): String {
             val hasArabic = input.any { it in '\u0600'..'\u06FF' || it in '\u0750'..'\u077F' || it in '\uFB50'..'\uFEFF' }
             if (!hasArabic) return input
+            val frenchAccents = "àâæçéèêëîïôœùûüÿÀÂÆÇÉÈÊËÎÏÔŒÙÛÜŸ"
             val parts = mutableListOf<String>()
             val currentLtr = StringBuilder()
             for (c in input) {
                 val isLtrKeep = c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' ||
-                    c in ":*./%+-"
+                    c in '\u0660'..'\u0669' || c in '\u06F0'..'\u06F9' ||
+                    c in frenchAccents || c in ":*./%+-"
                 if (!isLtrKeep) {
                     if (currentLtr.isNotEmpty()) {
                         parts += currentLtr.toString()
@@ -492,9 +537,9 @@ class OnnxPaddleOcrEngine(
                         val perim = 2f * (bw + bh).toFloat()
                         val pad = (area * (unclipRatio - 1f) / perim.coerceAtLeast(1f)).coerceIn(2f, 20f)
                         val l = ((minX - pad) / width).coerceIn(0f, 1f)
-                        val t = ((minY - pad * 0.7f) / height).coerceIn(0f, 1f)
+                        val t = ((minY - pad * 0.95f) / height).coerceIn(0f, 1f)
                         val r = ((maxX + 1 + pad) / width).coerceIn(l + 0.01f, 1f)
-                        val b = ((maxY + 1 + pad * 0.7f) / height).coerceIn(t + 0.01f, 1f)
+                        val b = ((maxY + 1 + pad * 0.95f) / height).coerceIn(t + 0.01f, 1f)
                         results += BoundingBox(l, t, r, b)
                         if (results.size >= maxCandidates) return results
                     }
@@ -620,6 +665,34 @@ class OnnxPaddleOcrEngine(
         val completed = if (lines.contains(" ")) lines else lines + " "
         if (isArabic) arDict = completed else latinDict = completed
         return completed
+    }
+
+    /** Checks that the ONNX output class dimension matches CTC blank(1) + dict lines + optional space(1). */
+    private fun verifyOutputClassesMatchDict(recSpec: OnDeviceModelSpec, dictSizeWithSpace: Int): Boolean {
+        val expectedOut = recSpec.outputShape.lastOrNull() ?: return true
+        if (expectedOut <= 0) return true
+        return expectedOut == dictSizeWithSpace + 1 || expectedOut == dictSizeWithSpace
+    }
+
+    private fun currentUsedHeapBytes(): Long {
+        val rt = Runtime.getRuntime()
+        return rt.totalMemory() - rt.freeMemory()
+    }
+
+    private fun availableHeapMb(): Long {
+        val rt = Runtime.getRuntime()
+        return (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())) / (1024L * 1024L)
+    }
+
+    /** Evicts the unused recognition session when RAM headroom drops to avoid holding 2 heavy models. */
+    fun releaseUnusedRecSession(keepArabic: Boolean) = lock.withLock {
+        if (keepArabic) {
+            runCatching { latinRecSession?.close() }
+            latinRecSession = null
+        } else {
+            runCatching { arRecSession?.close() }
+            arRecSession = null
+        }
     }
 
     /** Frees heavy ONNX sessions from RAM between document batches without losing installed files. */

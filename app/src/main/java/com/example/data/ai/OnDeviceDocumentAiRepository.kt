@@ -147,7 +147,21 @@ class OnDeviceDocumentAiRepository(
                 }
                 if (block != null) blocks += block
             }
-            return blocks.mapIndexed { order, b -> b.copy(readingOrder = order) }
+            val ordered = blocks.mapIndexed { order, b -> b.copy(readingOrder = order) }
+            val orderWarnings = ArabicUnicodeOrderValidator.validateReadingOrder(ordered)
+            val result = if (orderWarnings.isNotEmpty() && ordered.isNotEmpty()) {
+                ordered.mapIndexed { idx, b ->
+                    if (idx == 0) b.copy(
+                        uncertaintyReasons = (b.uncertaintyReasons + orderWarnings).distinct().take(6)
+                    ) else b
+                }
+            } else ordered
+            val rt = Runtime.getRuntime()
+            val freeMb = (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())) / (1024L * 1024L)
+            if (freeMb < 64L) {
+                releaseIdleSessions()
+            }
+            return result
         } finally {
             bitmap.recycle()
         }
@@ -284,12 +298,27 @@ class OnDeviceDocumentAiRepository(
                 else -> 13f
             }
 
+            val regionLang = ArabicUnicodeOrderValidator.detectRegionLanguage(
+                decision.chosenText,
+                fallback = finalPost.detectedLanguage
+            )
+            val unicodeReport = ArabicUnicodeOrderValidator.validateText(
+                text = decision.chosenText,
+                declaredDirection = finalPost.direction
+            )
+            val mergedReasons = (decision.uncertaintyReasons + unicodeReport.warnings).distinct().take(6)
+            val finalStatus = if (!unicodeReport.isValid && decision.status == VerificationStatus.HIGH_CONFIDENCE) {
+                VerificationStatus.NEEDS_REVIEW
+            } else {
+                decision.status
+            }
+
             return DocumentBlock(
                 type = region.type,
                 text = decision.chosenText,
                 originalText = decision.rawOcrText,
                 rawOcrText = decision.rawOcrText,
-                language = finalPost.detectedLanguage,
+                language = regionLang,
                 confidence = decision.calibratedConfidence,
                 readingOrder = region.readingOrder,
                 boundingBox = region.box,
@@ -301,8 +330,8 @@ class OnDeviceDocumentAiRepository(
                 ),
                 sourceNote = "on-device:${decision.engineSource}",
                 engineSource = decision.engineSource,
-                verificationStatus = decision.status,
-                uncertaintyReasons = decision.uncertaintyReasons,
+                verificationStatus = finalStatus,
+                uncertaintyReasons = mergedReasons,
                 alternativeText = decision.alternativeText,
                 suggestedCorrection = finalPost.suggestedCorrection,
                 imageQualityScore = pageQuality.qualityScore,
@@ -380,12 +409,16 @@ class OnDeviceDocumentAiRepository(
 
         val avgConf = if (cellConfs.isEmpty()) 0f else cellConfs.average().toFloat()
         val flatText = rowsData.joinToString("\n") { it.joinToString(" | ") }
+        val tableLang = ArabicUnicodeOrderValidator.detectRegionLanguage(
+            flatText,
+            fallback = if (isRtl) "ar" else "en"
+        )
         return DocumentBlock(
             type = BlockType.TABLE,
             text = flatText,
             originalText = flatText,
             rawOcrText = flatText,
-            language = if (isRtl) "ar" else "en",
+            language = tableLang,
             confidence = avgConf,
             readingOrder = region.readingOrder,
             boundingBox = region.box,
@@ -400,7 +433,8 @@ class OnDeviceDocumentAiRepository(
             },
             uncertaintyReasons = reasons.distinct().take(4),
             imageQualityScore = pageQuality.qualityScore,
-            isVerified = false
+            isVerified = false,
+            tableEvidence = region.tableEvidence
         )
     }
 

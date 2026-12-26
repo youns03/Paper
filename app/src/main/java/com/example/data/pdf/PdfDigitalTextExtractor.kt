@@ -74,6 +74,69 @@ object PdfDigitalTextExtractor {
     internal fun isEffectivelyBlankPage(inkDensity: Float): Boolean =
         inkDensity.isFinite() && inkDensity <= 0.00005f
 
+    data class DigitalTextQuality(
+        val isReliable: Boolean,
+        val meaningfulCharCount: Int,
+        val replacementCharRatio: Float,
+        val isolatedPresentationRatio: Float,
+        val reason: String? = null
+    )
+
+    internal fun assessQuality(blocks: List<DocumentBlock>, inkDensity: Float = 0f): DigitalTextQuality {
+        val fullText = blocks.joinToString("\n") { it.text }
+        val nonWs = fullText.filterNot { it.isWhitespace() }
+        val count = nonWs.length
+        if (count < MIN_MEANINGFUL_CHARACTERS) {
+            return DigitalTextQuality(
+                isReliable = false,
+                meaningfulCharCount = count,
+                replacementCharRatio = 0f,
+                isolatedPresentationRatio = 0f,
+                reason = "نص رقمي قصير جدًا أو غير مكتمل ($count حرف)"
+            )
+        }
+        val badChars = nonWs.count {
+            it == '\uFFFD' || it.code in 0x0000..0x0008 || it.code in 0x000E..0x001F || it.code in 0xE000..0xF8FF
+        }
+        val badRatio = badChars.toFloat() / count
+        if (badRatio > 0.03f) {
+            return DigitalTextQuality(
+                isReliable = false,
+                meaningfulCharCount = count,
+                replacementCharRatio = badRatio,
+                isolatedPresentationRatio = 0f,
+                reason = "أحرف تالفة أو ترميز غير صالح في الطبقة الرقمية (${(badRatio * 100).toInt()}%)"
+            )
+        }
+        val presForms = nonWs.count { it.code in 0xFB50..0xFDFF || it.code in 0xFE70..0xFEFF }
+        val presRatio = presForms.toFloat() / count
+        if (presRatio > 0.50f) {
+            return DigitalTextQuality(
+                isReliable = false,
+                meaningfulCharCount = count,
+                replacementCharRatio = badRatio,
+                isolatedPresentationRatio = presRatio,
+                reason = "أشكال عرض عربية غير مطبّعة (قد يكون النص مفصولًا أو معكوسًا)"
+            )
+        }
+        if (inkDensity >= 0.08f && count < 60) {
+            return DigitalTextQuality(
+                isReliable = false,
+                meaningfulCharCount = count,
+                replacementCharRatio = badRatio,
+                isolatedPresentationRatio = presRatio,
+                reason = "كثافة حبر عالية مقابل نص رقمي ضئيل (صفحة ممسوحة أو مخططة جزئيًا)"
+            )
+        }
+        return DigitalTextQuality(
+            isReliable = true,
+            meaningfulCharCount = count,
+            replacementCharRatio = badRatio,
+            isolatedPresentationRatio = presRatio,
+            reason = null
+        )
+    }
+
     internal fun detectLanguage(text: String): String {
         if (text.any { it.code in 0x0600..0x06FF || it.code in 0x0750..0x077F ||
                 it.code in 0x08A0..0x08FF || it.code in 0xFB50..0xFDFF || it.code in 0xFE70..0xFEFF

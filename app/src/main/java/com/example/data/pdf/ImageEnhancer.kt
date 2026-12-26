@@ -63,39 +63,53 @@ object ImageEnhancer {
             rotated.recycle()
         }
 
-        if (options.removeShadows) {
+        // Measure source quality FIRST so clean digital/crisp scans are NOT over-processed.
+        val sourceMetrics = assessPixelsQuality(pixels, width, height, effectiveDeskew)
+        var modified = false
+
+        if (options.removeShadows && sourceMetrics.backgroundUniformity < 0.88f) {
             normalizeShadows(pixels, width, height)
+            modified = true
         }
 
-        if (options.autoContrast || options.grayscaleMode) {
+        val needContrast = options.autoContrast && sourceMetrics.contrastScore < 0.72f
+        if (needContrast || options.grayscaleMode) {
             applyContrastAndTone(
                 pixels = pixels,
-                autoContrast = options.autoContrast,
+                autoContrast = needContrast,
                 grayscale = options.grayscaleMode,
                 preserveDiacritics = options.preserveDiacritics
             )
+            modified = true
         }
 
-        if (options.sharpenText && width > 2 && height > 2) {
+        if (options.sharpenText && sourceMetrics.sharpnessScore < 0.65f && width > 2 && height > 2) {
             applyGentleSharpenInPlace(pixels, width, height)
+            modified = true
         }
 
-        val metrics = assessPixelsQuality(pixels, width, height, effectiveDeskew)
+        val finalMetrics = if (modified) {
+            assessPixelsQuality(pixels, width, height, effectiveDeskew)
+        } else {
+            sourceMetrics
+        }
         val output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         output.setPixels(pixels, 0, width, 0, 0, width, height)
-        return output to metrics
+        return output to finalMetrics
     }
 
     /**
      * Produces a secondary enhanced image variant for retrying uncertain OCR regions:
-     * gentle grayscale + mild background leveling + isolated 1px speckle suppression
-     * (never eroding 2x2+ Arabic dots or diacritics).
+     * gentle upscaling (for tiny Arabic glyphs/dots) + mild background leveling + local contrast
+     * + isolated 1px speckle suppression (never eroding 2x2+ Arabic dots or diacritics).
      */
     fun createRetryVariant(source: Bitmap, preserveDiacritics: Boolean = true): Bitmap {
-        val width = source.width
-        val height = source.height
+        val upscaled = upscaleCropIfSmall(source, minHeightPx = 64, maxScale = 2.5f)
+        val width = upscaled.width
+        val height = upscaled.height
         val pixels = IntArray(width * height)
-        source.getPixels(pixels, 0, width, 0, 0, width, height)
+        upscaled.getPixels(pixels, 0, width, 0, 0, width, height)
+        if (upscaled !== source) upscaled.recycle()
 
         normalizeShadows(pixels, width, height)
         applyAdaptiveLocalContrast(pixels, width, height, preserveDiacritics)
@@ -106,6 +120,49 @@ object ImageEnhancer {
         val output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         output.setPixels(pixels, 0, width, 0, 0, width, height)
         return output
+    }
+
+    /**
+     * Upscales small Arabic text crops (e.g., footnotes, table cells, low-DPI PDF lines)
+     * using bilinear filtering so dots and diacritics survive recognition resizing.
+     */
+    fun upscaleCropIfSmall(source: Bitmap, minHeightPx: Int = 52, maxScale: Float = 2.5f): Bitmap {
+        if (source.height <= 0 || source.width <= 0 || source.height >= minHeightPx) return source
+        val scale = (minHeightPx.toFloat() / source.height.toFloat()).coerceIn(1f, maxScale)
+        if (scale <= 1.08f) return source
+        val newW = (source.width * scale).toInt().coerceAtMost(2400)
+        val newH = (source.height * scale).toInt().coerceAtMost(640)
+        if (newW <= source.width && newH <= source.height) return source
+        return runCatching { Bitmap.createScaledBitmap(source, newW, newH, true) }.getOrDefault(source)
+    }
+
+    /**
+     * Adds a clean background-colored border around tight text-line crops so PaddleOCR CTC
+     * never clips leading/trailing Alef, Hamza, dots, or diacritics at the crop edges.
+     */
+    fun padWithBackground(source: Bitmap, padX: Int = 8, padY: Int = 4): Bitmap {
+        val w = source.width
+        val h = source.height
+        if (w < 4 || h < 4) return source
+        // Estimate light background color from corner pixels.
+        val corners = intArrayOf(
+            source.getPixel(0, 0),
+            source.getPixel(w - 1, 0),
+            source.getPixel(0, h - 1),
+            source.getPixel(w - 1, h - 1)
+        )
+        var rSum = 0; var gSum = 0; var bSum = 0
+        for (c in corners) {
+            rSum += (c shr 16) and 0xFF
+            gSum += (c shr 8) and 0xFF
+            bSum += c and 0xFF
+        }
+        val bg = Color.rgb((rSum / 4).coerceIn(200, 255), (gSum / 4).coerceIn(200, 255), (bSum / 4).coerceIn(200, 255))
+        val out = Bitmap.createBitmap(w + padX * 2, h + padY * 2, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        canvas.drawColor(bg)
+        canvas.drawBitmap(source, padX.toFloat(), padY.toFloat(), Paint(Paint.FILTER_BITMAP_FLAG))
+        return out
     }
 
     fun assessQuality(bitmap: Bitmap, estimatedSkewDeg: Float = 0f): ImageQualityMetrics {

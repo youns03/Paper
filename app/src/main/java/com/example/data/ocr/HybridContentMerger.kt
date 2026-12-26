@@ -79,12 +79,14 @@ object HybridContentMerger {
 
             val digital = taggedDigital[bestIdx]
             if (ocr.type == BlockType.TABLE && digital.type != BlockType.TABLE) {
-                // Preserve structured OCR table alongside digital text flagged for review.
-                additions += ocr.copy(
-                    verificationStatus = VerificationStatus.NEEDS_REVIEW,
-                    uncertaintyReasons = (ocr.uncertaintyReasons + "تداخل محتمل مع نص رقمي في نفس المنطقة").distinct()
-                )
-                unresolved = true
+                // Only add a conflicting OCR table when backed by real ruled-grid evidence.
+                if (!ocr.tableEvidence.isNullOrBlank()) {
+                    additions += ocr.copy(
+                        verificationStatus = VerificationStatus.NEEDS_REVIEW,
+                        uncertaintyReasons = (ocr.uncertaintyReasons + "تداخل محتمل مع نص رقمي في نفس المنطقة").distinct()
+                    )
+                    unresolved = true
+                }
                 continue
             }
 

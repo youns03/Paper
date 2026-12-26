@@ -170,8 +170,26 @@ object ExtractionCompletenessValidator {
      * Throws [IllegalStateException] with an actionable Arabic message if blocked.
      */
     fun requireCanExport(document: ProjectDocument, targetMode: ReconstructionMode) {
-        if (targetMode != ReconstructionMode.FULL_TEXT_REFLOW) return
         val report = analyze(document)
+        val hasNonBlankPages = document.pages.any { it.extractionSource != ExtractionSource.BLANK_CONFIRMED }
+        if (document.pages.isEmpty()) {
+            throw IllegalStateException("تم إيقاف التصدير: لا توجد صفحات محفوظة في هذا المستند.")
+        }
+        if (hasNonBlankPages && report.totalCharacters == 0) {
+            throw IllegalStateException(
+                "تم إيقاف التصدير لمنع إنشاء ملف فارغ: إجمالي النص المستخرج صفر حرف. " +
+                    "تأكد من اكتمال OCR أو استخراج النص الرقمي قبل التصدير (نتائج المشروع لا تزال محفوظة)."
+            )
+        }
+        if (targetMode != ReconstructionMode.FULL_TEXT_REFLOW) {
+            val incomplete = document.pages.count { !it.ocrCompleted && it.extractionSource != ExtractionSource.BLANK_CONFIRMED }
+            if (incomplete > 0) {
+                throw IllegalStateException(
+                    "تم إيقاف التصدير: لا تزال هناك $incomplete صفحة لم تكتمل معالجتها بعد. أكمل معالجة الصفحات أولاً."
+                )
+            }
+            return
+        }
         if (!report.isReadyForFullReflow) {
             throw IllegalStateException(
                 "تم إيقاف التصدير بنمط إعادة التدفّق النصي لمنع فقدان المحتوى أو إخراج صور بدل النص:\n" +
