@@ -37,7 +37,7 @@ import kotlin.math.roundToInt
 class OnDeviceDocumentAiRepository(
     context: Context,
     val modelStorage: ModelStorageManager = ModelStorageManager(context.applicationContext),
-    private val enableExperimentalOnnx: Boolean = false
+    private val enableExperimentalOnnx: Boolean = true
 ) : DocumentAiRepository {
 
     private val tesseractEngine = TesseractOcrEngine(modelStorage)
@@ -45,21 +45,19 @@ class OnDeviceDocumentAiRepository(
     private val onnxEngine: OnnxPaddleOcrEngine get() = onnxEngineDelegate.value
 
     override val isLiveAiConnected: Boolean
-        get() = modelStorage.hasAnyTesseractModel() ||
-            (enableExperimentalOnnx && (modelStorage.hasOnnxArabicRecognition() || modelStorage.hasOnnxLatinRecognition()))
+        get() = (enableExperimentalOnnx && modelStorage.hasOnnxAnyRecognition()) ||
+            modelStorage.hasAnyTesseractModel()
 
     override val statusNotice: String
         get() = when {
-            enableExperimentalOnnx &&
-                (modelStorage.hasOnnxArabicRecognition() || modelStorage.hasOnnxLatinRecognition()) &&
-                modelStorage.hasAnyTesseractModel() ->
-                "وضع العمل المحلي المزدوج جاهز (Tesseract + ONNX تجريبي) دون إنترنت."
+            enableExperimentalOnnx && modelStorage.hasOnnxAnyRecognition() && modelStorage.hasAnyTesseractModel() ->
+                "الوضع المزدوج جاهز دون إنترنت: PP-OCRv5 (رئيسي) + Tesseract (تحقق مزدوج)."
+            enableExperimentalOnnx && modelStorage.hasOnnxAnyRecognition() ->
+                "محرك PP-OCRv5 ONNX جاهز للعمل محليًا دون إنترنت."
             modelStorage.hasAnyTesseractModel() ->
-                "محرك Tesseract المحلي جاهز للإنتاج دون إنترنت (العربية / الفرنسية / الإنجليزية)."
-            enableExperimentalOnnx && (modelStorage.hasOnnxArabicRecognition() || modelStorage.hasOnnxLatinRecognition()) ->
-                "تم تفعيل وضع ONNX التجريبي (التعرّف على السطور فقط)."
+                "محرك Tesseract المحلي جاهز دون إنترنت (يُنصح بتنزيل حزمة PP-OCRv5 لرفع الدقة العربية)."
             else ->
-                "لا توجد نماذج Tesseract محلية مثبّتة بعد. نزّل نماذج ara / fra / eng من الإعدادات للعمل دون إنترنت."
+                "لم تُثبّت نماذج OCR بعد. نزّل حزمة العربية أو الفرنسية/الإنجليزية من مدير النماذج."
         }
 
     fun hasReadyEngineFor(languages: List<String>): Boolean =
@@ -411,11 +409,11 @@ class OnDeviceDocumentAiRepository(
         val onnxReady = enableExperimentalOnnx &&
             onnxEngine.checkReadiness(languages) == OcrEngineReadiness.READY
         return when {
-            // Production default: Tesseract4Android is always primary until full ONNX det+layout+table
-            // integration is verified on real Arabic documents.
-            tessReady && onnxReady -> tesseractEngine to onnxEngine
-            tessReady -> tesseractEngine to null
+            // PP-OCRv5 ONNX is the primary recognition engine when installed; Tesseract cross-checks
+            // low-confidence, numeric, and disputed regions without replacing PP-OCRv5.
+            onnxReady && tessReady -> onnxEngine to tesseractEngine
             onnxReady -> onnxEngine to null
+            tessReady -> tesseractEngine to null
             else -> null to null
         }
     }
@@ -453,6 +451,12 @@ class OnDeviceDocumentAiRepository(
             request.protectedTerms
         )
     )
+
+    fun releaseIdleSessions() {
+        if (onnxEngineDelegate.isInitialized()) {
+            onnxEngine.releaseIdleSessions()
+        }
+    }
 
     fun close() {
         tesseractEngine.close()

@@ -8,12 +8,18 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [ProjectEntity::class, VersionEntity::class, DocumentPageEntity::class],
-    version = 2,
+    entities = [
+        ProjectEntity::class,
+        VersionEntity::class,
+        DocumentPageEntity::class,
+        InstalledModelEntity::class
+    ],
+    version = 3,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun projectDao(): ProjectDao
+    abstract fun modelDao(): ModelDao
 
     companion object {
         private val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -35,6 +41,31 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `installed_models` (
+                        `modelId` TEXT NOT NULL,
+                        `version` TEXT NOT NULL,
+                        `source` TEXT NOT NULL,
+                        `installState` TEXT NOT NULL,
+                        `localPath` TEXT NOT NULL,
+                        `fileSizeBytes` INTEGER NOT NULL,
+                        `expectedBytes` INTEGER NOT NULL,
+                        `downloadedBytes` INTEGER NOT NULL,
+                        `sha256` TEXT,
+                        `runtimeVersion` TEXT NOT NULL,
+                        `verifiedAt` INTEGER NOT NULL,
+                        `errorMessage` TEXT,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`modelId`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -45,7 +76,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "waraq_studio.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

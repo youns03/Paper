@@ -809,6 +809,7 @@ class ProjectRepository(
                         }
                     }
 
+                    onDeviceRepo.releaseIdleSessions()
                     val elapsedMs = System.currentTimeMillis() - t0
                     doc = doc.copy(pages = updatedPages.toList())
                     val incompleteAfter = updatedPages.count { !it.ocrCompleted }
@@ -831,10 +832,16 @@ class ProjectRepository(
                             }
                         }
                         val baseMetrics = doc.metrics ?: PipelineMetrics()
+                        val engineTag = when {
+                            onDeviceRepo.modelStorage.hasOnnxAnyRecognition() &&
+                                onDeviceRepo.modelStorage.hasAnyTesseractModel() -> "on-device:ppocrv5+tesseract"
+                            onDeviceRepo.modelStorage.hasOnnxAnyRecognition() -> "on-device:ppocrv5-onnx"
+                            else -> "on-device:tesseract"
+                        }
                         doc = doc.copy(
                             metrics = baseMetrics.copy(
                                 backendOcrPagesCount = pendingPageCount,
-                                engineName = "on-device:tesseract"
+                                engineName = engineTag
                             )
                         )
                         updateStage(

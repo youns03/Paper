@@ -84,6 +84,7 @@ fun HomeScreen(
     onRenameProject: (String, String) -> Unit,
     onDuplicateProject: (String) -> Unit,
     onDeleteProject: (String) -> Unit,
+    onOpenModelManager: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var renameTarget by remember { mutableStateOf<ProjectSummary?>(null) }
@@ -156,7 +157,36 @@ fun HomeScreen(
                 }
 
                 if (!isLiveAiConnected) {
-                    item { AiPlaceholderNoticeBanner(strings = strings) }
+                    item {
+                        androidx.compose.material3.Surface(
+                            modifier = Modifier.fillMaxWidth().testTag("first_run_models_banner"),
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "تجهيز محركات OCR المحلية (مرة واحدة)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    text = "لا يتضمن التطبيق نماذج ثقيلة للحفاظ على حجمه صغيرًا. نزّل حزمة العربية (~12.2 MB) أو الفرنسية/الإنجليزية (~12.3 MB) للعمل محليًا دون إنترنت.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                                )
+                                Button(
+                                    onClick = onOpenModelManager,
+                                    modifier = Modifier.testTag("open_model_manager_cta")
+                                ) {
+                                    Text("فتح مدير النماذج والتنزيل")
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if (resumableProject != null) {

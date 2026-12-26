@@ -19,6 +19,7 @@ import com.example.data.ocr.OnDeviceDocumentAiRepository
 import com.example.data.local.AppDatabase
 import com.example.data.ocr.InstalledModelState
 import com.example.data.ocr.InstalledModelStatus
+import com.example.data.ocr.ModelDownloadManager
 import com.example.data.ocr.ModelStorageManager
 import com.example.data.ocr.OnDeviceModelSpec
 import com.example.data.pdf.PdfInspectionResult
@@ -91,7 +92,8 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     private val networkMonitor = AndroidNetworkMonitor(application)
     val isOnline: StateFlow<Boolean> = networkMonitor.isOnline
 
-    val modelStorage = ModelStorageManager(application)
+    val modelStorage = ModelStorageManager(application, db.modelDao())
+    private val modelDownloadManager = ModelDownloadManager(application, modelStorage, db.modelDao())
     private val onDeviceAiRepo = OnDeviceDocumentAiRepository(application, modelStorage)
     private val repo = ProjectRepository(application, db.projectDao(), onDeviceAiRepo)
 
@@ -101,8 +103,8 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     val aiStatusNotice: String
         get() = onDeviceAiRepo.statusNotice
 
-    private val _modelStatuses = MutableStateFlow<List<InstalledModelStatus>>(emptyList())
-    val modelStatuses: StateFlow<List<InstalledModelStatus>> = _modelStatuses.asStateFlow()
+    val modelStatuses: StateFlow<List<InstalledModelStatus>> = modelDownloadManager.statuses
+    val modelSpaceInfo: StateFlow<com.example.data.ocr.StorageSpaceInfo> = modelDownloadManager.spaceInfo
 
     private val _modelStorageBytes = MutableStateFlow(0L)
     val modelStorageBytes: StateFlow<Long> = _modelStorageBytes.asStateFlow()
@@ -117,56 +119,75 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     val storageUsageBytes: StateFlow<Long> = _storageUsageBytes.asStateFlow()
 
     init {
+        viewModelScope.launch {
+            modelDownloadManager.spaceInfo.collect { info ->
+                _modelStorageBytes.value = info.modelsUsedBytes
+            }
+        }
         refreshModelStatuses()
         refreshStorageUsage()
         attachActiveBackgroundWork()
     }
 
     fun refreshModelStatuses() {
-        viewModelScope.launch(Dispatchers.IO) {
-            _modelStatuses.value = modelStorage.getAllStatuses()
-            _modelStorageBytes.value = modelStorage.getTotalStorageBytes()
-        }
+        modelDownloadManager.refresh()
+    }
+
+    fun openModelManager() {
+        navigateTo(AppScreen.Settings)
     }
 
     fun downloadOnDeviceModel(spec: OnDeviceModelSpec) {
-        viewModelScope.launch {
-            updateModelRow(spec.id) {
-                it.copy(state = InstalledModelState.DOWNLOADING, progress = 0f, errorMessage = null)
-            }
-            val result = modelStorage.downloadModel(spec) { progress ->
-                updateModelRow(spec.id) {
-                    it.copy(state = InstalledModelState.DOWNLOADING, progress = progress)
+        modelDownloadManager.enqueueModel(spec)
+            .onSuccess { count ->
+                _bannerMessage.value = if (count > 0) {
+                    "بدأ تنزيل ${spec.titleAr} في الخلفية ($count مكونات)."
+                } else {
+                    "النموذج مثبّت بالفعل ومحدّث: ${spec.titleAr}"
                 }
             }
-            result.onSuccess { status ->
-                updateModelRow(spec.id) { status }
-                _modelStorageBytes.value = withContext(Dispatchers.IO) { modelStorage.getTotalStorageBytes() }
-                _bannerMessage.value = "تم تثبيت النموذج المحلي: ${spec.titleAr}"
-            }.onFailure { err ->
-                updateModelRow(spec.id) {
-                    it.copy(
-                        state = InstalledModelState.NOT_INSTALLED,
-                        progress = 0f,
-                        errorMessage = err.localizedMessage ?: "فشل التنزيل."
-                    )
-                }
-                _bannerMessage.value = err.localizedMessage ?: "تعذّر تنزيل النموذج."
+            .onFailure { err ->
+                _bannerMessage.value = err.localizedMessage ?: "تعذّر بدء تنزيل النموذج."
             }
-        }
+    }
+
+    fun downloadModelPack(pack: com.example.data.ocr.ModelPackSpec) {
+        modelDownloadManager.enqueuePack(pack)
+            .onSuccess { count ->
+                _bannerMessage.value = if (count > 0) {
+                    "بدأ تنزيل «${pack.titleAr}» في الخلفية ($count ملفات)."
+                } else {
+                    "جميع ملفات «${pack.titleAr}» مثبّتة وجاهزة بالفعل."
+                }
+            }
+            .onFailure { err ->
+                _bannerMessage.value = err.localizedMessage ?: "تعذّر تنزيل الحزمة."
+            }
+    }
+
+    fun pauseOnDeviceModel(spec: OnDeviceModelSpec) {
+        modelDownloadManager.pauseModel(spec)
+        _bannerMessage.value = "تم إيقاف تنزيل ${spec.titleAr} مؤقتًا (يمكن الاستئناف لاحقًا)."
+    }
+
+    fun resumeOnDeviceModel(spec: OnDeviceModelSpec) {
+        modelDownloadManager.resumeModel(spec)
+        _bannerMessage.value = "جارٍ استئناف تنزيل ${spec.titleAr}…"
+    }
+
+    fun retryOnDeviceModel(spec: OnDeviceModelSpec) {
+        modelDownloadManager.retryModel(spec)
+        _bannerMessage.value = "جارٍ إعادة محاولة تنزيل ${spec.titleAr}…"
     }
 
     fun importOnDeviceModel(spec: OnDeviceModelSpec, uri: Uri) {
         viewModelScope.launch {
             val result = modelStorage.importModelFromUri(spec, uri)
-            result.onSuccess { status ->
-                updateModelRow(spec.id) { status }
-                _modelStorageBytes.value = withContext(Dispatchers.IO) { modelStorage.getTotalStorageBytes() }
-                _bannerMessage.value = "تم استيراد النموذج بنجاح: ${spec.titleAr}"
+            result.onSuccess {
+                modelDownloadManager.refresh()
+                _bannerMessage.value = "تم التحقق من النموذج واستيراده بنجاح: ${spec.titleAr}"
             }.onFailure { err ->
-                updateModelRow(spec.id) {
-                    it.copy(errorMessage = err.localizedMessage ?: "فشل الاستيراد.")
-                }
+                modelDownloadManager.refresh()
                 _bannerMessage.value = err.localizedMessage ?: "تعذّر استيراد ملف النموذج."
             }
         }
@@ -175,14 +196,13 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteOnDeviceModel(spec: OnDeviceModelSpec) {
         viewModelScope.launch {
             modelStorage.deleteModel(spec)
-            refreshModelStatuses()
-            _bannerMessage.value = "تم حذف النموذج: ${spec.titleAr}"
-        }
-    }
-
-    private fun updateModelRow(id: String, transform: (InstalledModelStatus) -> InstalledModelStatus) {
-        _modelStatuses.value = _modelStatuses.value.map { row ->
-            if (row.spec.id == id) transform(row) else row
+                .onSuccess {
+                    modelDownloadManager.refresh()
+                    _bannerMessage.value = "تم حذف النموذج: ${spec.titleAr}"
+                }
+                .onFailure { err ->
+                    _bannerMessage.value = err.localizedMessage ?: "لا يمكن حذف النموذج حاليًا."
+                }
         }
     }
 

@@ -134,6 +134,7 @@ private fun WaraqStudioApp(
     val storageUsageBytes by vm.storageUsageBytes.collectAsStateWithLifecycle()
     val modelStatuses by vm.modelStatuses.collectAsStateWithLifecycle()
     val modelStorageBytes by vm.modelStorageBytes.collectAsStateWithLifecycle()
+    val modelSpaceInfo by vm.modelSpaceInfo.collectAsStateWithLifecycle()
     val isOnline by vm.isOnline.collectAsStateWithLifecycle()
 
     val strings = remember(prefs.language) { stringsFor(prefs.language) }
@@ -404,7 +405,8 @@ private fun WaraqStudioApp(
                                             onCompareProject = { vm.openProject(it, AppScreen.Compare) },
                                             onRenameProject = vm::renameProject,
                                             onDuplicateProject = vm::duplicateProject,
-                                            onDeleteProject = vm::deleteProject
+                                            onDeleteProject = vm::deleteProject,
+                                            onOpenModelManager = vm::openModelManager
                                         )
 
                                         AppScreen.Templates -> TemplatesGalleryScreen(
@@ -424,7 +426,12 @@ private fun WaraqStudioApp(
                                             onClearExportCache = vm::clearExportCache,
                                             modelStatuses = modelStatuses,
                                             modelStorageBytes = modelStorageBytes,
+                                            modelSpaceInfo = modelSpaceInfo,
                                             onDownloadModel = vm::downloadOnDeviceModel,
+                                            onDownloadPack = vm::downloadModelPack,
+                                            onPauseModel = vm::pauseOnDeviceModel,
+                                            onResumeModel = vm::resumeOnDeviceModel,
+                                            onRetryModel = vm::retryOnDeviceModel,
                                             onImportModel = vm::importOnDeviceModel,
                                             onDeleteModel = vm::deleteOnDeviceModel
                                         )

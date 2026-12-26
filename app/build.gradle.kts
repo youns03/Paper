@@ -43,7 +43,8 @@ android {
   buildTypes {
     release {
       isCrunchPngs = false
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
@@ -53,6 +54,34 @@ android {
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")
+    }
+  }
+  val enableAbiSplits = providers.gradleProperty("paperSplitAbis").orNull?.toBoolean() == true
+  if (enableAbiSplits) {
+    splits {
+      abi {
+        isEnable = true
+        reset()
+        include("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+        isUniversalApk = true
+      }
+    }
+  }
+  packaging {
+    jniLibs {
+      // Compresses .so native libraries inside the APK (e.g. arm64 libonnxruntime.so: 34.6 MB -> 13.1 MB).
+      useLegacyPackaging = true
+    }
+    resources {
+      // Remove unused BouncyCastle post-quantum crypto lookup tables pulled transitively by pdfbox-android (~4 MB saved).
+      excludes += setOf(
+        "org/bouncycastle/pqc/**",
+        "META-INF/LICENSE*",
+        "META-INF/NOTICE*",
+        "META-INF/DEPENDENCIES",
+        "META-INF/AL2.0",
+        "META-INF/LGPL2.1"
+      )
     }
   }
   compileOptions {

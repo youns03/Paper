@@ -52,14 +52,23 @@ class TesseractOcrEngine(
             ?: return null
         val (dataPath, langExpr, isBest) = prepared
         val key = "$dataPath|$langExpr"
+        val lockedIds = langExpr.split("+").mapNotNull { lang ->
+            when (lang) {
+                "ara" -> if (isBest) ModelCatalog.tessAraBest.id else ModelCatalog.tessAraFast.id
+                "fra" -> if (isBest) ModelCatalog.tessFraBest.id else ModelCatalog.tessFraFast.id
+                "eng" -> if (isBest) ModelCatalog.tessEngBest.id else ModelCatalog.tessEngFast.id
+                else -> null
+            }
+        }
 
         val startMs = SystemClock.elapsedRealtime()
-        return runCatching {
-            val tess = ensureInitialized(dataPath, langExpr, key, isBest) ?: return null
-            tess.setPageSegMode(
-                if (singleLine) TessBaseAPI.PageSegMode.PSM_SINGLE_LINE
-                else TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK
-            )
+        return ActiveModelRegistry.withModels(lockedIds) {
+            runCatching {
+                val tess = ensureInitialized(dataPath, langExpr, key, isBest) ?: return@withModels null
+                tess.setPageSegMode(
+                    if (singleLine) TessBaseAPI.PageSegMode.PSM_SINGLE_LINE
+                    else TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK
+                )
             tess.setImage(bitmap)
             // Force recognition before reading confidences and word iterator.
             val rawText = tess.utF8Text.orEmpty().trim()
@@ -108,6 +117,7 @@ class TesseractOcrEngine(
                 durationMs = SystemClock.elapsedRealtime() - startMs,
                 warning = "تعذّر تشغيل Tesseract محليًا: ${error.localizedMessage ?: error.javaClass.simpleName}"
             )
+            }
         }
     }
 
