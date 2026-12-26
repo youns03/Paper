@@ -6,24 +6,30 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import com.example.data.ai.BackendDocumentAiRepository
 import com.example.data.ai.DocumentAiRepository
-import com.example.data.ocr.OnDeviceDocumentAiRepository
 import com.example.data.export.DocumentExporter
+import com.example.data.local.DocumentPageEntity
 import com.example.data.local.ProjectDao
 import com.example.data.local.ProjectEntity
-import com.example.data.local.DocumentPageEntity
 import com.example.data.local.VersionEntity
+import com.example.data.ocr.ExtractionCompletenessValidator
+import com.example.data.ocr.HybridContentMerger
+import com.example.data.ocr.OnDeviceDocumentAiRepository
 import com.example.data.pdf.ImageEnhancer
 import com.example.data.pdf.ImageQualityMetrics
+import com.example.data.pdf.PdfDigitalTextExtractor
 import com.example.data.pdf.PdfInspectionResult
 import com.example.data.pdf.PdfProcessor
-import com.example.data.pdf.PdfDigitalTextExtractor
 import com.example.data.pdf.SamplePdfGenerator
 import com.example.data.quality.QualityEngine
+import com.example.domain.model.BlockType
+import com.example.domain.model.DocumentBlock
 import com.example.domain.model.DocumentPage
 import com.example.domain.model.DocumentVersion
 import com.example.domain.model.EnhancementOptions
 import com.example.domain.model.ExportResult
 import com.example.domain.model.ExportSettings
+import com.example.domain.model.ExtractionMode
+import com.example.domain.model.ExtractionSource
 import com.example.domain.model.ProcessingStageState
 import com.example.domain.model.ProjectDocument
 import com.example.domain.model.ProjectSummary
@@ -396,6 +402,7 @@ class ProjectRepository(
                 emptyMap()
             }
 
+            val extractionMode = doc.extractionMode
             val pages = mutableListOf<DocumentPage>()
             val total = doc.metadata.pageCount.coerceAtLeast(1)
             PdfProcessor.renderPages(
@@ -403,26 +410,115 @@ class ProjectRepository(
                 outputDir = dir,
                 pageCount = total
             ) { rendered ->
-                // Tables, charts, mixed-image pages, and scanned pages stay on the self-hosted backend OCR path.
-                // The local text layer is only accepted for pages classified as regular digital text.
-                val candidateBlocks = if (rendered.classifiedType == PageType.DIGITAL_TEXT) {
-                    localTextByPage[rendered.pageIndex].orEmpty()
+                val rawDigitalBlocks = localTextByPage[rendered.pageIndex].orEmpty()
+                    .map { it.copy(sourcePageIndex = rendered.pageIndex) }
+                val hasAnyDigital = PdfDigitalTextExtractor.hasAnySelectableText(rawDigitalBlocks)
+                val hasStrongDigital = PdfDigitalTextExtractor.hasUsableText(rawDigitalBlocks)
+                val isBlankPage = !hasAnyDigital &&
+                    PdfDigitalTextExtractor.isEffectivelyBlankPage(rendered.inkDensity)
+
+                // Never discard native PDF text just because a page is MIXED, TABLE_HEAVY, or MULTI_COLUMN.
+                val preservedBlocks = if (extractionMode == ExtractionMode.OCR_SCANNED) {
+                    emptyList()
+                } else if (hasAnyDigital) {
+                    rawDigitalBlocks
                 } else {
                     emptyList()
                 }
-                val localBlocks = candidateBlocks.takeIf(PdfDigitalTextExtractor::hasUsableText).orEmpty()
-                val hasSelectableText = localBlocks.isNotEmpty()
-                val isBlankPage = !hasSelectableText &&
-                    PdfDigitalTextExtractor.isEffectivelyBlankPage(rendered.inkDensity)
-                val isLocallyComplete = hasSelectableText || isBlankPage
 
-                // If the bitmap looks text-like but PDFBox could not find a selectable layer,
-                // treat it as a scan instead of silently skipping enhancement and cloud OCR.
+                val isLocallyComplete: Boolean
+                val extractionSource: ExtractionSource
+                val pageError: String?
+
+                when (extractionMode) {
+                    ExtractionMode.DIGITAL_ONLY -> {
+                        when {
+                            hasAnyDigital -> {
+                                isLocallyComplete = true
+                                extractionSource = ExtractionSource.DIGITAL_NATIVE
+                                pageError = null
+                            }
+                            isBlankPage -> {
+                                isLocallyComplete = true
+                                extractionSource = ExtractionSource.BLANK_CONFIRMED
+                                pageError = null
+                            }
+                            else -> {
+                                isLocallyComplete = false
+                                extractionSource = ExtractionSource.FAILED_NO_TEXT
+                                pageError = "لا تحتوي هذه الصفحة على طبقة نص رقمية. اختر وضع «تلقائي ذكي» أو «OCR للصفحات المصوّرة»."
+                            }
+                        }
+                    }
+
+                    ExtractionMode.AUTO_SMART -> {
+                        when {
+                            hasStrongDigital && rendered.classifiedType == PageType.DIGITAL_TEXT -> {
+                                isLocallyComplete = true
+                                extractionSource = ExtractionSource.DIGITAL_NATIVE
+                                pageError = null
+                            }
+                            isBlankPage -> {
+                                isLocallyComplete = true
+                                extractionSource = ExtractionSource.BLANK_CONFIRMED
+                                pageError = null
+                            }
+                            hasAnyDigital -> {
+                                // Keep native digital blocks intact AND send to Stage 4 for hybrid OCR + merge.
+                                isLocallyComplete = false
+                                extractionSource = ExtractionSource.HYBRID_MERGED
+                                pageError = null
+                            }
+                            else -> {
+                                isLocallyComplete = false
+                                extractionSource = ExtractionSource.UNKNOWN
+                                pageError = null
+                            }
+                        }
+                    }
+
+                    ExtractionMode.HYBRID -> {
+                        when {
+                            isBlankPage -> {
+                                isLocallyComplete = true
+                                extractionSource = ExtractionSource.BLANK_CONFIRMED
+                                pageError = null
+                            }
+                            else -> {
+                                isLocallyComplete = false
+                                extractionSource = if (hasAnyDigital) ExtractionSource.HYBRID_MERGED else ExtractionSource.UNKNOWN
+                                pageError = null
+                            }
+                        }
+                    }
+
+                    ExtractionMode.OCR_SCANNED, ExtractionMode.FULL_PAGE_OCR -> {
+                        when {
+                            isBlankPage -> {
+                                isLocallyComplete = true
+                                extractionSource = ExtractionSource.BLANK_CONFIRMED
+                                pageError = null
+                            }
+                            else -> {
+                                isLocallyComplete = false
+                                extractionSource = if (extractionMode == ExtractionMode.FULL_PAGE_OCR && hasAnyDigital) {
+                                    ExtractionSource.HYBRID_MERGED
+                                } else {
+                                    ExtractionSource.UNKNOWN
+                                }
+                                pageError = null
+                            }
+                        }
+                    }
+                }
+
                 val effectivePageType = when {
-                    isLocallyComplete -> PageType.DIGITAL_TEXT
-                    rendered.classifiedType == PageType.DIGITAL_TEXT -> PageType.SCANNED_IMAGE
+                    isLocallyComplete && extractionSource == ExtractionSource.DIGITAL_NATIVE -> PageType.DIGITAL_TEXT
+                    isLocallyComplete && extractionSource == ExtractionSource.BLANK_CONFIRMED -> PageType.DIGITAL_TEXT
+                    rendered.classifiedType == PageType.DIGITAL_TEXT && !isLocallyComplete -> PageType.SCANNED_IMAGE
                     else -> rendered.classifiedType
                 }
+
                 pages.add(
                     DocumentPage(
                         pageIndex = rendered.pageIndex,
@@ -432,10 +528,13 @@ class ProjectRepository(
                         detectedLanguages = doc.metadata.detectedLanguages,
                         originalImagePath = rendered.bitmapPath,
                         enhancedImagePath = rendered.bitmapPath,
-                        blocks = localBlocks,
-                        averageConfidence = if (localBlocks.isEmpty()) 0f
-                            else localBlocks.map { it.confidence }.average().toFloat(),
-                        ocrCompleted = isLocallyComplete
+                        blocks = preservedBlocks,
+                        averageConfidence = if (preservedBlocks.isEmpty()) 0f
+                            else preservedBlocks.map { it.confidence }.average().toFloat(),
+                        ocrCompleted = isLocallyComplete,
+                        ocrError = pageError,
+                        extractionSource = extractionSource,
+                        isFullPageImageOnly = false
                     )
                 )
                 val current = pages.size
@@ -444,7 +543,7 @@ class ProjectRepository(
                     StageId.ANALYZE_PAGES,
                     StageStatus.RUNNING,
                     current.toFloat() / total,
-                    "تحليل الصفحة $current من $total — استخراج محلي: $locallyExtracted"
+                    "تحليل الصفحة $current من $total — استخراج محلي مكتمل: $locallyExtracted"
                 )
             }
             val renderMs = System.currentTimeMillis() - t0
@@ -460,7 +559,7 @@ class ProjectRepository(
                 StageId.ANALYZE_PAGES,
                 StageStatus.COMPLETED,
                 1f,
-                "تم تحليل ${pages.size} صفحة؛ اكتمل محليًا النص الرقمي والصفحات الفارغة في $localPageCount صفحة",
+                "تم تحليل ${pages.size} صفحة؛ اكتمل الاستخراج الرقمي المحلي والصفحات الفارغة في $localPageCount صفحة",
                 renderMs
             )
             saveDocument(doc, status = "PROCESSING")
@@ -525,15 +624,28 @@ class ProjectRepository(
             saveDocument(doc, status = "PROCESSING")
         }
 
-        // Stage 4: OCR remaining image pages (100% on-device preferred, backend optional fallback).
+        // Stage 4: OCR remaining image/hybrid pages (100% on-device Tesseract primary).
         if (startIndex <= 3) {
             val t0 = System.currentTimeMillis()
+            // Re-open any previously saved image-only fallback pages when FULL_TEXT_REFLOW is requested.
+            if (doc.reconstructionMode == ReconstructionMode.FULL_TEXT_REFLOW) {
+                val reopened = doc.pages.map { page ->
+                    if (page.extractionSource != ExtractionSource.BLANK_CONFIRMED &&
+                        ExtractionCompletenessValidator.isFullPageFallbackPage(page)
+                    ) {
+                        page.copy(ocrCompleted = false, isFullPageImageOnly = false, extractionSource = ExtractionSource.UNKNOWN)
+                    } else page
+                }
+                doc = doc.copy(pages = reopened)
+            }
+
             val pendingPageCount = doc.pages.count { !it.ocrCompleted }
             val completedBefore = doc.pages.count { it.ocrCompleted }
             val totalPageCount = doc.pages.size.coerceAtLeast(1)
             val realFraction = (completedBefore.toFloat() / totalPageCount).coerceIn(0f, 0.99f)
             val onDeviceRepo = aiRepository as? OnDeviceDocumentAiRepository
             val backendRepo = aiRepository as? BackendDocumentAiRepository
+            val figuresDir = File(dir, "figures")
 
             when {
                 pendingPageCount == 0 -> {
@@ -547,16 +659,31 @@ class ProjectRepository(
                     saveDocument(doc, status = "PROCESSING")
                 }
 
+                doc.extractionMode == ExtractionMode.DIGITAL_ONLY -> {
+                    val missingNums = doc.pages.filter { !it.ocrCompleted }.map { it.pageIndex + 1 }
+                    updateStage(
+                        StageId.OCR_LAYOUT,
+                        StageStatus.FAILED,
+                        realFraction,
+                        "وضع «النص الرقمي فقط» لا يشغّل OCR. هناك ${missingNums.size} صفحة بدون نص رقمي.",
+                        System.currentTimeMillis() - t0,
+                        "الصفحات التالية مصوّرة أو بلا نص قابل للتحديد: ${missingNums.take(10).joinToString("، ")}. غيّر وضع الاستخراج إلى «تلقائي ذكي» أو «OCR للصفحات المصوّرة»."
+                    )
+                    saveDocument(doc, status = "ERROR")
+                }
+
                 onDeviceRepo != null && onDeviceRepo.hasReadyEngineFor(doc.metadata.detectedLanguages) -> {
                     updateStage(
                         StageId.OCR_LAYOUT,
                         StageStatus.RUNNING,
                         realFraction.coerceAtLeast(0.02f),
-                        "جارٍ تحليل التخطيط والتعرّف محليًا داخل الهاتف دون إنترنت..."
+                        "جارٍ تحليل التخطيط والتعرّف محليًا عبر Tesseract دون إنترنت..."
                     )
                     var processedInRun = 0
                     val updatedPages = doc.pages.toMutableList()
                     var fatalLocalError: String? = null
+                    val primaryIsRtl = doc.metadata.detectedLanguages.isEmpty() ||
+                        doc.metadata.detectedLanguages.any { it.lowercase().startsWith("ar") }
 
                     for (i in updatedPages.indices) {
                         val page = updatedPages[i]
@@ -565,13 +692,19 @@ class ProjectRepository(
                             ?: page.originalImagePath?.takeIf { File(it).isFile }
                         if (imgPath == null) {
                             fatalLocalError = "صورة الصفحة ${page.pageIndex + 1} غير موجودة."
-                            updatedPages[i] = page.copy(ocrError = fatalLocalError)
+                            updatedPages[i] = page.copy(
+                                ocrError = fatalLocalError,
+                                ocrCompleted = false,
+                                extractionSource = ExtractionSource.FAILED_NO_TEXT
+                            )
                             continue
                         }
                         try {
-                            val pageBlocks = onDeviceRepo.analyzePageImage(
+                            val ocrBlocks = onDeviceRepo.analyzePageImage(
                                 imagePath = imgPath,
-                                selectedLanguages = doc.metadata.detectedLanguages
+                                selectedLanguages = doc.metadata.detectedLanguages,
+                                pageIndex = page.pageIndex,
+                                figuresOutputDir = figuresDir
                             ) { curRegion, totalRegions ->
                                 val base = (completedBefore + processedInRun).toFloat() / totalPageCount
                                 val inner = (curRegion.toFloat() / totalRegions.coerceAtLeast(1)) / totalPageCount
@@ -582,13 +715,82 @@ class ProjectRepository(
                                     "معالجة محلية — صفحة ${page.pageIndex + 1} (منطقة $curRegion/$totalRegions)"
                                 )
                             }
-                            val avgConf = if (pageBlocks.isEmpty()) 0f
-                                else pageBlocks.map { it.confidence }.average().toFloat()
+
+                            val existingDigital = if (doc.extractionMode == ExtractionMode.OCR_SCANNED) {
+                                emptyList()
+                            } else {
+                                page.blocks.filter { it.engineSource == "pdfbox-digital" }
+                            }
+
+                            val finalBlocks: List<DocumentBlock>
+                            val source: ExtractionSource
+                            val hasUnresolvedOverlap: Boolean
+
+                            when {
+                                existingDigital.isNotEmpty() && doc.extractionMode == ExtractionMode.FULL_PAGE_OCR -> {
+                                    val merged = HybridContentMerger.compareFullPage(
+                                        digitalBlocks = existingDigital,
+                                        ocrBlocks = ocrBlocks,
+                                        pageIndex = page.pageIndex,
+                                        isRtlPrimary = primaryIsRtl
+                                    )
+                                    finalBlocks = merged.blocks
+                                    source = ExtractionSource.HYBRID_MERGED
+                                    hasUnresolvedOverlap = merged.hasUnresolvedOverlap
+                                }
+                                existingDigital.isNotEmpty() -> {
+                                    val merged = HybridContentMerger.merge(
+                                        digitalBlocks = existingDigital,
+                                        ocrBlocks = ocrBlocks,
+                                        pageIndex = page.pageIndex,
+                                        isRtlPrimary = primaryIsRtl
+                                    )
+                                    finalBlocks = merged.blocks
+                                    source = ExtractionSource.HYBRID_MERGED
+                                    hasUnresolvedOverlap = merged.hasUnresolvedOverlap
+                                }
+                                else -> {
+                                    finalBlocks = HybridContentMerger.sortReadingOrder(ocrBlocks, primaryIsRtl)
+                                    source = ExtractionSource.OCR_LOCAL
+                                    hasUnresolvedOverlap = false
+                                }
+                            }
+
+                            val hasRealExtractedText = finalBlocks.any { block ->
+                                when (block.type) {
+                                    BlockType.IMAGE -> false
+                                    BlockType.TABLE -> block.tableData?.rows?.any { r -> r.any { it.isNotBlank() } } == true ||
+                                        block.text.isNotBlank()
+                                    else -> !block.isFullPageFallback && block.text.isNotBlank()
+                                }
+                            }
+
+                            if (!hasRealExtractedText && page.extractionSource != ExtractionSource.BLANK_CONFIRMED) {
+                                val msg = "لم يُستخرج أي نص قابل للاستخدام من الصفحة ${page.pageIndex + 1}."
+                                updatedPages[i] = page.copy(
+                                    blocks = finalBlocks,
+                                    ocrCompleted = false,
+                                    ocrError = msg,
+                                    extractionSource = ExtractionSource.FAILED_NO_TEXT,
+                                    isFullPageImageOnly = false,
+                                    hasUnresolvedHybridOverlap = hasUnresolvedOverlap
+                                )
+                                fatalLocalError = msg
+                                doc = doc.copy(pages = updatedPages.toList())
+                                savePageCheckpoint(doc, updatedPages[i], status = "PROCESSING")
+                                continue
+                            }
+
+                            val avgConf = if (finalBlocks.isEmpty()) 0f
+                                else finalBlocks.map { it.confidence }.average().toFloat()
                             val completedPage = page.copy(
-                                blocks = pageBlocks,
+                                blocks = finalBlocks,
                                 averageConfidence = avgConf,
                                 ocrCompleted = true,
-                                ocrError = null
+                                ocrError = null,
+                                extractionSource = source,
+                                isFullPageImageOnly = false,
+                                hasUnresolvedHybridOverlap = hasUnresolvedOverlap
                             )
                             updatedPages[i] = completedPage
                             processedInRun++
@@ -598,7 +800,11 @@ class ProjectRepository(
                             throw cancelled
                         } catch (err: Exception) {
                             val msg = err.message?.ifBlank { null } ?: err.javaClass.simpleName
-                            updatedPages[i] = page.copy(ocrError = msg)
+                            updatedPages[i] = page.copy(
+                                ocrError = msg,
+                                ocrCompleted = false,
+                                extractionSource = ExtractionSource.FAILED_NO_TEXT
+                            )
                             fatalLocalError = msg
                         }
                     }
@@ -611,9 +817,9 @@ class ProjectRepository(
                             StageId.OCR_LAYOUT,
                             StageStatus.FAILED,
                             ((updatedPages.size - incompleteAfter).toFloat() / totalPageCount).coerceIn(0f, 0.99f),
-                            "توقفت المعالجة المحلية ($incompleteAfter صفحة متبقية).",
+                            "توقفت المعالجة المحلية ($incompleteAfter صفحة تحتاج استخراج نص أو إعادة محاولة).",
                             elapsedMs,
-                            fatalLocalError ?: "يمكن الاستئناف من آخر صفحة محفوظة."
+                            fatalLocalError ?: "يمكن الاستئناف من آخر صفحة محفوظة أو مراجعة الصفحات المتعثرة."
                         )
                         saveDocument(doc, status = "ERROR")
                     } else {
@@ -628,11 +834,7 @@ class ProjectRepository(
                         doc = doc.copy(
                             metrics = baseMetrics.copy(
                                 backendOcrPagesCount = pendingPageCount,
-                                engineName = if (onDeviceRepo.modelStorage.hasOnnxArabicRecognition()) {
-                                    "on-device:onnx+tesseract"
-                                } else {
-                                    "on-device:tesseract"
-                                }
+                                engineName = "on-device:tesseract"
                             )
                         )
                         updateStage(
@@ -656,7 +858,7 @@ class ProjectRepository(
                         StageId.OCR_LAYOUT,
                         StageStatus.FAILED,
                         realFraction,
-                        "يلزم تثبيت نماذج OCR المحلية لمعالجة $pendingPageCount صفحة مصوّرة.",
+                        "يلزم تثبيت نماذج Tesseract المحلية لمعالجة $pendingPageCount صفحة مصوّرة.",
                         System.currentTimeMillis() - t0,
                         "$missingMsg الصفحات الرقمية المستخرجة محفوظة."
                     )
@@ -875,4 +1077,71 @@ class ProjectRepository(
         withContext(Dispatchers.IO) {
             DocumentExporter.export(context, document, settings, toJson(document))
         }
+
+    /**
+     * Re-runs local OCR on a single page without reprocessing the rest of the document.
+     * Useful for retrying a weak or mixed page or checking a scanned page after switching modes.
+     */
+    suspend fun reprocessPageWithLocalOcr(
+        document: ProjectDocument,
+        pageIndex: Int,
+        overrideMode: ExtractionMode = ExtractionMode.HYBRID
+    ): ProjectDocument = withContext(Dispatchers.IO) {
+        val onDeviceRepo = aiRepository as? OnDeviceDocumentAiRepository
+            ?: throw IllegalStateException("محرك OCR المحلي غير متاح.")
+        if (!onDeviceRepo.hasReadyEngineFor(document.metadata.detectedLanguages)) {
+            throw IllegalStateException(onDeviceRepo.missingModelsExplanation(document.metadata.detectedLanguages))
+        }
+        val targetIdx = document.pages.indexOfFirst { it.pageIndex == pageIndex }
+        if (targetIdx < 0) return@withContext document
+        val page = document.pages[targetIdx]
+        val imgPath = page.enhancedImagePath?.takeIf { File(it).isFile }
+            ?: page.originalImagePath?.takeIf { File(it).isFile }
+            ?: throw IllegalStateException("صورة الصفحة ${pageIndex + 1} غير متوفرة لإعادة المعالجة.")
+        val figuresDir = File(PdfProcessor.projectDir(context, document.id), "figures")
+        val primaryIsRtl = document.metadata.detectedLanguages.isEmpty() ||
+            document.metadata.detectedLanguages.any { it.lowercase().startsWith("ar") }
+        val ocrBlocks = onDeviceRepo.analyzePageImage(
+            imagePath = imgPath,
+            selectedLanguages = document.metadata.detectedLanguages,
+            pageIndex = page.pageIndex,
+            figuresOutputDir = figuresDir
+        )
+        val existingDigital = if (overrideMode == ExtractionMode.OCR_SCANNED) {
+            emptyList()
+        } else {
+            page.blocks.filter { it.engineSource == "pdfbox-digital" }
+        }
+        val (finalBlocks, source, hasOverlap) = when {
+            existingDigital.isNotEmpty() && overrideMode == ExtractionMode.FULL_PAGE_OCR -> {
+                val m = HybridContentMerger.compareFullPage(existingDigital, ocrBlocks, page.pageIndex, primaryIsRtl)
+                Triple(m.blocks, ExtractionSource.HYBRID_MERGED, m.hasUnresolvedOverlap)
+            }
+            existingDigital.isNotEmpty() -> {
+                val m = HybridContentMerger.merge(existingDigital, ocrBlocks, page.pageIndex, primaryIsRtl)
+                Triple(m.blocks, ExtractionSource.HYBRID_MERGED, m.hasUnresolvedOverlap)
+            }
+            else -> Triple(HybridContentMerger.sortReadingOrder(ocrBlocks, primaryIsRtl), ExtractionSource.OCR_LOCAL, false)
+        }
+        val hasText = finalBlocks.any { block ->
+            when (block.type) {
+                BlockType.IMAGE -> false
+                BlockType.TABLE -> block.tableData?.rows?.any { r -> r.any { it.isNotBlank() } } == true || block.text.isNotBlank()
+                else -> !block.isFullPageFallback && block.text.isNotBlank()
+            }
+        }
+        val updatedPage = page.copy(
+            blocks = finalBlocks,
+            averageConfidence = if (finalBlocks.isEmpty()) 0f else finalBlocks.map { it.confidence }.average().toFloat(),
+            ocrCompleted = hasText,
+            ocrError = if (hasText) null else "لم يُستخرج نص قابل للاستخدام من الصفحة ${pageIndex + 1}.",
+            extractionSource = if (hasText) source else ExtractionSource.FAILED_NO_TEXT,
+            isFullPageImageOnly = false,
+            hasUnresolvedHybridOverlap = hasOverlap
+        )
+        val updatedPages = document.pages.toMutableList().also { it[targetIdx] = updatedPage }
+        val updatedDoc = document.copy(pages = updatedPages.toList())
+        savePageCheckpoint(updatedDoc, updatedPage, status = "READY")
+        updatedDoc
+    }
 }

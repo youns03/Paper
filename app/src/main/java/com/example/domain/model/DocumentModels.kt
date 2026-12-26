@@ -39,10 +39,28 @@ enum class PageType {
     MULTI_COLUMN
 }
 
+enum class ExtractionMode {
+    AUTO_SMART,
+    DIGITAL_ONLY,
+    OCR_SCANNED,
+    HYBRID,
+    FULL_PAGE_OCR
+}
+
 enum class ReconstructionMode {
+    FULL_TEXT_REFLOW,
     FULL_REDESIGN,
     PRESERVE_ORIGINAL,
     HYBRID_MODERN
+}
+
+enum class ExtractionSource {
+    UNKNOWN,
+    DIGITAL_NATIVE,
+    OCR_LOCAL,
+    HYBRID_MERGED,
+    BLANK_CONFIRMED,
+    FAILED_NO_TEXT
 }
 
 enum class TemplateId {
@@ -162,7 +180,10 @@ data class DocumentBlock(
     val uncertaintyReasons: List<String> = emptyList(),
     val alternativeText: String? = null,
     val suggestedCorrection: String? = null,
-    val imageQualityScore: Float = 1f
+    val imageQualityScore: Float = 1f,
+    val isCroppedFigure: Boolean = false,
+    val isFullPageFallback: Boolean = false,
+    val sourcePageIndex: Int = -1
 )
 
 @JsonClass(generateAdapter = true)
@@ -182,7 +203,10 @@ data class DocumentPage(
     /** True after a local text layer or self-hosted backend OCR has completely handled this page, including blank pages. */
     val ocrCompleted: Boolean = false,
     /** Classified error message when the latest OCR attempt for this page failed; cleared on success. */
-    val ocrError: String? = null
+    val ocrError: String? = null,
+    val extractionSource: ExtractionSource = ExtractionSource.UNKNOWN,
+    val isFullPageImageOnly: Boolean = false,
+    val hasUnresolvedHybridOverlap: Boolean = false
 )
 
 @JsonClass(generateAdapter = true)
@@ -246,6 +270,7 @@ data class ProjectDocument(
     val originalFilePath: String = "",
     val workingFilePath: String = "",
     val reconstructionMode: ReconstructionMode = ReconstructionMode.HYBRID_MODERN,
+    val extractionMode: ExtractionMode = ExtractionMode.AUTO_SMART,
     val templateId: TemplateId = TemplateId.MODERN_PRO,
     val enhancementOptions: EnhancementOptions = EnhancementOptions(),
     val showHeadersFooters: Boolean = true,
@@ -333,12 +358,43 @@ data class ExportSettings(
     val includeImages: Boolean = true
 )
 
+data class ExtractionCompletenessReport(
+    val totalSourcePages: Int,
+    val digitalPages: Int,
+    val ocrPages: Int,
+    val hybridPages: Int,
+    val confirmedBlankPages: Int,
+    val missingTextPages: List<Int>,
+    val fullPageFallbackPages: List<Int>,
+    val unresolvedOverlapPages: List<Int>,
+    val totalCharacters: Int,
+    val totalWords: Int,
+    val reviewNeededBlocks: Int,
+    val unreadableBlocks: Int,
+    val tableCount: Int,
+    val tableCellCount: Int,
+    val croppedFigureCount: Int,
+    val isReadyForFullReflow: Boolean,
+    val blockingReasons: List<String>
+)
+
+data class ExportVerificationResult(
+    val passed: Boolean,
+    val outputPageCount: Int,
+    val extractedCharCount: Int,
+    val expectedCharCount: Int,
+    val coverageRatio: Float,
+    val missingNumbers: List<String>,
+    val warnings: List<String>
+)
+
 data class ExportResult(
     val filePath: String,
     val fileName: String,
     val format: ExportFormat,
     val sizeBytes: Long,
-    val pageCount: Int
+    val pageCount: Int,
+    val verification: ExportVerificationResult? = null
 )
 
 data class DocumentVersion(

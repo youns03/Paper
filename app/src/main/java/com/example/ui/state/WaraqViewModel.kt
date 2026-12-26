@@ -33,6 +33,7 @@ import com.example.domain.model.DocumentVersion
 import com.example.domain.model.EnhancementOptions
 import com.example.domain.model.ExportResult
 import com.example.domain.model.ExportSettings
+import com.example.domain.model.ExtractionMode
 import com.example.domain.model.ProjectDocument
 import com.example.domain.model.ProjectSummary
 import com.example.domain.model.QualityIssue
@@ -78,7 +79,8 @@ data class PendingImport(
     val inspection: PdfInspectionResult,
     val isBuiltInSample: Boolean,
     val selectedLanguages: Set<String> = setOf("ar", "fr", "en"),
-    val reconstructionMode: ReconstructionMode = ReconstructionMode.HYBRID_MODERN,
+    val extractionMode: ExtractionMode = ExtractionMode.AUTO_SMART,
+    val reconstructionMode: ReconstructionMode = ReconstructionMode.FULL_TEXT_REFLOW,
     val templateId: TemplateId = TemplateId.MODERN_PRO,
     val enhancement: EnhancementOptions = EnhancementOptions()
 )
@@ -382,6 +384,7 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
                 originalFilePath = pending.inspection.originalFilePath,
                 workingFilePath = pending.inspection.originalFilePath,
                 reconstructionMode = pending.reconstructionMode,
+                extractionMode = pending.extractionMode,
                 templateId = pending.templateId,
                 enhancementOptions = pending.enhancement,
                 stages = defaultStages()
@@ -981,5 +984,23 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearExportResult() {
         _exportResult.value = null
+    }
+
+    fun reprocessSinglePage(pageIndex: Int, overrideMode: ExtractionMode = ExtractionMode.HYBRID) {
+        val doc = _activeDocument.value ?: return
+        if (_isProcessing.value) return
+        viewModelScope.launch {
+            _isProcessing.value = true
+            runCatching {
+                repo.reprocessPageWithLocalOcr(doc, pageIndex, overrideMode)
+            }.onSuccess { updated ->
+                _activeDocument.value = updated
+                _qualityIssues.value = QualityEngine.analyzeDocument(updated)
+                _bannerMessage.value = "أُعيدت معالجة الصفحة ${pageIndex + 1} محليًا بنجاح."
+            }.onFailure { err ->
+                _bannerMessage.value = err.localizedMessage ?: "تعذّرت إعادة معالجة الصفحة."
+            }
+            _isProcessing.value = false
+        }
     }
 }

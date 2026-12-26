@@ -14,6 +14,7 @@ import android.text.TextDirectionHeuristics
 import android.text.TextPaint
 import androidx.core.content.res.ResourcesCompat
 import com.example.R
+import com.example.data.ocr.ExtractionCompletenessValidator
 import com.example.domain.model.BlockAlignment
 import com.example.domain.model.BlockType
 import com.example.domain.model.DesignTemplate
@@ -22,6 +23,7 @@ import com.example.domain.model.ExportFormat
 import com.example.domain.model.ExportQuality
 import com.example.domain.model.ExportResult
 import com.example.domain.model.ExportSettings
+import com.example.domain.model.ExportVerificationResult
 import com.example.domain.model.ProjectDocument
 import com.example.domain.model.ReconstructionMode
 import com.example.domain.model.TemplateCatalog
@@ -46,6 +48,9 @@ object DocumentExporter {
         settings: ExportSettings,
         documentJson: String
     ): ExportResult {
+        // Hard guard: never export an incomplete or image-substituted FULL_TEXT_REFLOW document.
+        ExtractionCompletenessValidator.requireCanExport(document, document.reconstructionMode)
+
         val exportsDir = File(context.filesDir, "exports").apply { mkdirs() }
         val safeBase = document.metadata.title
             .replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_")
@@ -57,8 +62,13 @@ object DocumentExporter {
 
         val template = TemplateCatalog.byId(settings.templateId)
 
+        var verification: ExportVerificationResult? = null
         val pageCount = when (settings.format) {
-            ExportFormat.PDF -> exportPdf(context, document, template, settings, outFile)
+            ExportFormat.PDF -> {
+                val pages = exportPdf(context, document, template, settings, outFile)
+                verification = PdfExportVerifier.verify(context, outFile, document, pages)
+                pages
+            }
             ExportFormat.DOCX -> {
                 exportDocx(document, template, settings, outFile)
                 document.pages.size.coerceAtLeast(1)
@@ -82,7 +92,8 @@ object DocumentExporter {
             fileName = fileName,
             format = settings.format,
             sizeBytes = outFile.length(),
-            pageCount = pageCount
+            pageCount = pageCount,
+            verification = verification
         )
     }
 
@@ -322,6 +333,9 @@ object DocumentExporter {
         settings: ExportSettings,
         outFile: File
     ): Int {
+        if (document.reconstructionMode == ReconstructionMode.FULL_TEXT_REFLOW) {
+            return exportReflowPdf(context, document, template, settings, outFile)
+        }
         if (document.reconstructionMode == ReconstructionMode.PRESERVE_ORIGINAL &&
             document.pages.isNotEmpty()
         ) {
@@ -614,6 +628,268 @@ object DocumentExporter {
         return pageNumber
     }
 
+    /**
+     * True dynamic full-text reflow PDF generator powered by [ReflowPaginationEngine].
+     * Flows content continuously without source page breaks, splits long paragraphs cleanly at
+     * line boundaries, repeats table headers across page breaks, and emits only real selectable text.
+     */
+    private fun exportReflowPdf(
+        context: Context,
+        document: ProjectDocument,
+        template: DesignTemplate,
+        settings: ExportSettings,
+        outFile: File
+    ): Int {
+        val pageW = settings.pageSize.widthPt
+        val pageH = settings.pageSize.heightPt
+        val margin = template.marginPt
+        val contentW = (pageW - margin * 2f).coerceAtLeast(120f)
+        val headerSpace = if (settings.includeHeadersFooters) 28f else 0f
+        val footerSpace = if (settings.includeHeadersFooters || settings.includePageNumbers) 32f else 0f
+        val contentH = (pageH - margin * 2f - headerSpace - footerSpace - 4f).coerceAtLeast(120f)
+
+        val headingTf = resolveTypeface(context, template.headingFontKey)
+        val bodyTf = resolveTypeface(context, template.bodyFontKey)
+        val primaryColor = Color.parseColor(template.primaryHex)
+        val accentColor = Color.parseColor(template.accentHex)
+        val pageBg = Color.parseColor(template.pageBgHex)
+        val bodyColor = Color.parseColor(template.bodyTextHex)
+        val tableHeaderBg = Color.parseColor(template.tableHeaderBgHex)
+        val tableBorderColor = Color.parseColor(template.tableBorderHex)
+        val isHeaderDark = Color.red(tableHeaderBg) * 0.299 +
+            Color.green(tableHeaderBg) * 0.587 +
+            Color.blue(tableHeaderBg) * 0.114 < 140
+
+        val measurer = object : ReflowPaginationEngine.TextMeasurer {
+            private fun makeLayout(text: String, style: ReflowPaginationEngine.ReflowTextStyle, maxW: Float): StaticLayout {
+                val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                    typeface = if (style.isBold) headingTf else bodyTf
+                    textSize = style.fontSizePt
+                }
+                val heuristic = when (style.direction) {
+                    TextDirection.RTL -> TextDirectionHeuristics.RTL
+                    TextDirection.LTR -> TextDirectionHeuristics.LTR
+                    TextDirection.AUTO -> TextDirectionHeuristics.FIRSTSTRONG_RTL
+                }
+                return StaticLayout.Builder.obtain(text, 0, text.length, paint, maxW.toInt().coerceAtLeast(20))
+                    .setAlignment(mapAlignment(style.alignment))
+                    .setTextDirection(heuristic)
+                    .setLineSpacing(style.lineSpacingExtraPt, style.lineSpacingMult)
+                    .build()
+            }
+
+            override fun breakIntoLines(
+                text: String,
+                style: ReflowPaginationEngine.ReflowTextStyle,
+                maxWidthPt: Float
+            ): List<ReflowPaginationEngine.MeasuredLine> {
+                if (text.isBlank()) return emptyList()
+                val layout = makeLayout(text, style, maxWidthPt)
+                return (0 until layout.lineCount).map { i ->
+                    val start = layout.getLineStart(i)
+                    val end = layout.getLineEnd(i)
+                    val h = (layout.getLineBottom(i) - layout.getLineTop(i)).toFloat().coerceAtLeast(style.fontSizePt)
+                    ReflowPaginationEngine.MeasuredLine(text = text.substring(start, end), heightPt = h)
+                }
+            }
+
+            override fun measureHeight(
+                text: String,
+                style: ReflowPaginationEngine.ReflowTextStyle,
+                maxWidthPt: Float
+            ): Float {
+                if (text.isBlank()) return 0f
+                return makeLayout(text, style, maxWidthPt).height.toFloat()
+            }
+        }
+
+        val config = ReflowPaginationEngine.ReflowConfig(
+            contentWidthPt = contentW,
+            contentHeightPt = contentH,
+            fontScale = 1f,
+            showHeadingRule = template.showDecorativeRule,
+            includeImages = settings.includeImages,
+            imageHeightResolver = { path, maxW ->
+                val f = File(path)
+                if (!f.isFile) null else {
+                    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(path, opts)
+                    if (opts.outWidth <= 0 || opts.outHeight <= 0) null else {
+                        val scale = minOf(maxW / opts.outWidth, 260f / opts.outHeight, 1f)
+                        (opts.outWidth * scale) to (opts.outHeight * scale)
+                    }
+                }
+            }
+        )
+
+        val reflowPages = ReflowPaginationEngine.paginate(document, config, measurer)
+        val totalOutPages = reflowPages.size
+        val pdf = PdfDocument()
+        val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(document.metadata.updatedAt))
+
+        for (rPage in reflowPages) {
+            val outPage = pdf.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, rPage.pageNumber).create())
+            val canvas = outPage.canvas
+            canvas.drawColor(pageBg)
+
+            if (template.headingAccentBar) {
+                canvas.drawRect(0f, 0f, pageW.toFloat(), 8f, Paint().apply { color = primaryColor })
+                canvas.drawRect(pageW - 120f, 8f, pageW.toFloat(), 11f, Paint().apply { color = accentColor })
+            }
+            if (settings.includeHeadersFooters) {
+                drawTextBlock(
+                    canvas, document.metadata.title, bodyTf, 9f, Color.GRAY,
+                    margin, margin - 10f, contentW.toInt(),
+                    Layout.Alignment.ALIGN_NORMAL, TextDirection.AUTO
+                )
+                canvas.drawLine(
+                    margin, margin + 8f, pageW - margin, margin + 8f,
+                    Paint().apply { color = tableBorderColor; strokeWidth = 0.7f }
+                )
+            }
+
+            var cursorY = margin + headerSpace + 4f
+            for (item in rPage.items) {
+                when (item) {
+                    is ReflowPaginationEngine.ReflowItem.TextSlice -> {
+                        val tf = if (item.style.isBold) headingTf else bodyTf
+                        val color = when (item.blockType) {
+                            BlockType.HEADING_1, BlockType.HEADING_2 -> primaryColor
+                            BlockType.HEADING_3 -> accentColor
+                            BlockType.HEADER -> Color.GRAY
+                            BlockType.FOOTER, BlockType.FOOTNOTE -> Color.DKGRAY
+                            else -> bodyColor
+                        }
+                        val drawnH = drawTextBlock(
+                            canvas, item.text, tf, item.style.fontSizePt, color,
+                            margin, cursorY, contentW.toInt(),
+                            mapAlignment(item.style.alignment), item.style.direction
+                        )
+                        if (item.drawHeadingRule) {
+                            val ruleY = cursorY + drawnH + 4f
+                            canvas.drawLine(margin, ruleY, margin + contentW, ruleY, Paint().apply {
+                                this.color = accentColor
+                                strokeWidth = 1.4f
+                            })
+                        }
+                        cursorY += item.heightPt
+                    }
+
+                    is ReflowPaginationEngine.ReflowItem.QuoteSlice -> {
+                        val boxH = (item.heightPt - if (item.isLastSliceOfBlock) item.style.spacingAfterPt else 0f)
+                            .coerceAtLeast(24f)
+                        canvas.drawRoundRect(
+                            RectF(margin, cursorY, margin + contentW, cursorY + boxH),
+                            8f, 8f,
+                            Paint().apply { color = Color.parseColor("#F4EFE6") }
+                        )
+                        val isRtlBlock = item.style.direction != TextDirection.LTR
+                        val barX = if (isRtlBlock) margin + contentW - 5f else margin
+                        canvas.drawRect(barX, cursorY, barX + 5f, cursorY + boxH, Paint().apply { color = accentColor })
+                        drawTextBlock(
+                            canvas, item.text, bodyTf, item.style.fontSizePt, primaryColor,
+                            margin + config.quoteHorizontalPadPt,
+                            cursorY + config.quoteVerticalPadPt,
+                            (contentW - config.quoteHorizontalPadPt * 2f).toInt().coerceAtLeast(20),
+                            mapAlignment(item.style.alignment), item.style.direction
+                        )
+                        cursorY += item.heightPt
+                    }
+
+                    is ReflowPaginationEngine.ReflowItem.TableSegment -> {
+                        if (!item.title.isNullOrBlank()) {
+                            cursorY += drawTextBlock(
+                                canvas, item.title, headingTf, 11f, primaryColor,
+                                margin, cursorY, contentW.toInt(),
+                                Layout.Alignment.ALIGN_NORMAL,
+                                if (item.isRtl) TextDirection.RTL else TextDirection.LTR
+                            ) + 6f
+                        }
+                        val colW = contentW / item.colCount.coerceAtLeast(1)
+                        val borderPaint = Paint().apply {
+                            color = tableBorderColor
+                            style = Paint.Style.STROKE
+                            strokeWidth = 0.8f
+                        }
+                        item.rows.forEachIndexed { rIdx, row ->
+                            val orderedRow = if (item.isRtl) row.cells.reversed() else row.cells
+                            for (cIdx in 0 until item.colCount) {
+                                val cellText = orderedRow.getOrNull(cIdx).orEmpty()
+                                val x = margin + cIdx * colW
+                                val rect = RectF(x, cursorY, x + colW, cursorY + row.heightPt)
+                                val bgColor = when {
+                                    row.isHeader -> tableHeaderBg
+                                    rIdx % 2 == 0 -> Color.parseColor("#F5F8F8")
+                                    else -> Color.WHITE
+                                }
+                                canvas.drawRect(rect, Paint().apply { color = bgColor })
+                                canvas.drawRect(rect, borderPaint)
+                                val txtColor = if (row.isHeader && isHeaderDark) Color.WHITE else bodyColor
+                                drawTextBlock(
+                                    canvas, cellText,
+                                    if (row.isHeader) headingTf else bodyTf,
+                                    config.tableFontSizePt, txtColor,
+                                    x + 4f, cursorY + 5f,
+                                    (colW - 8f).toInt().coerceAtLeast(12),
+                                    Layout.Alignment.ALIGN_CENTER,
+                                    if (item.isRtl) TextDirection.RTL else TextDirection.LTR
+                                )
+                            }
+                            cursorY += row.heightPt
+                        }
+                        cursorY += if (item.isContinuation) 8f else 12f
+                    }
+
+                    is ReflowPaginationEngine.ReflowItem.FigureItem -> {
+                        val bmp = BitmapFactory.decodeFile(item.imagePath)
+                        if (bmp != null) {
+                            val x = margin + (contentW - item.widthPt) / 2f
+                            val dst = RectF(x, cursorY, x + item.widthPt, cursorY + item.heightDrawPt)
+                            val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                            if (settings.quality == ExportQuality.COMPACT) imgPaint.isDither = true
+                            canvas.drawBitmap(bmp, null, dst, imgPaint)
+                            bmp.recycle()
+                            var figY = cursorY + item.heightDrawPt + 6f
+                            if (!item.caption.isNullOrBlank()) {
+                                drawTextBlock(
+                                    canvas, item.caption, bodyTf, 9f, Color.GRAY,
+                                    margin, figY, contentW.toInt(),
+                                    Layout.Alignment.ALIGN_CENTER, item.direction
+                                )
+                            }
+                        }
+                        cursorY += item.heightPt
+                    }
+                }
+            }
+
+            if (settings.includePageNumbers || settings.includeHeadersFooters) {
+                val label = buildString {
+                    if (settings.includePageNumbers) append("صفحة ${rPage.pageNumber} من $totalOutPages")
+                    if (settings.includeHeadersFooters) {
+                        if (isNotEmpty()) append(" • ")
+                        append("ورق ستوديو • $dateStr")
+                    }
+                }
+                canvas.drawLine(
+                    margin, pageH - margin - 16f, pageW - margin, pageH - margin - 16f,
+                    Paint().apply { color = tableBorderColor; strokeWidth = 0.6f }
+                )
+                drawTextBlock(
+                    canvas, label, bodyTf, 8.5f, Color.GRAY,
+                    margin, pageH - margin - 10f, contentW.toInt(),
+                    Layout.Alignment.ALIGN_CENTER, TextDirection.RTL
+                )
+            }
+
+            pdf.finishPage(outPage)
+        }
+
+        FileOutputStream(outFile).use { pdf.writeTo(it) }
+        pdf.close()
+        return totalOutPages
+    }
+
     private fun drawTextBlock(
         canvas: Canvas,
         text: String,
@@ -679,10 +955,16 @@ object DocumentExporter {
         settings: ExportSettings,
         outFile: File
     ) {
+        val isReflow = document.reconstructionMode == ReconstructionMode.FULL_TEXT_REFLOW
         val bodyXml = StringBuilder()
-        document.pages.forEachIndexed { pIdx, page ->
+        document.pages.sortedBy { it.pageIndex }.forEachIndexed { pIdx, page ->
             page.blocks.sortedBy { it.readingOrder }.forEach { block ->
                 val isRtl = block.style.direction != TextDirection.LTR
+                if (isReflow && block.type == BlockType.IMAGE &&
+                    !ExtractionCompletenessValidator.isAllowedFigureInReflow(block, page)
+                ) {
+                    return@forEach
+                }
                 when (block.type) {
                     BlockType.TABLE -> {
                         val td = block.tableData
@@ -694,17 +976,19 @@ object DocumentExporter {
                             if (td.isRtl) bodyXml.append("<w:bidiVisual/>")
                             bodyXml.append("<w:tblBorders><w:top w:val=\"single\" w:sz=\"6\" w:color=\"${template.tableBorderHex.removePrefix("#")}\"/><w:left w:val=\"single\" w:sz=\"6\" w:color=\"${template.tableBorderHex.removePrefix("#")}\"/><w:bottom w:val=\"single\" w:sz=\"6\" w:color=\"${template.tableBorderHex.removePrefix("#")}\"/><w:right w:val=\"single\" w:sz=\"6\" w:color=\"${template.tableBorderHex.removePrefix("#")}\"/><w:insideH w:val=\"single\" w:sz=\"4\" w:color=\"${template.tableBorderHex.removePrefix("#")}\"/><w:insideV w:val=\"single\" w:sz=\"4\" w:color=\"${template.tableBorderHex.removePrefix("#")}\"/></w:tblBorders></w:tblPr>")
                             td.rows.forEachIndexed { rIdx, row ->
-                                bodyXml.append("<w:tr>")
+                                val isHeader = td.hasHeaderRow && rIdx == 0
+                                val trPr = if (isHeader) "<w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>" else "<w:trPr><w:cantSplit/></w:trPr>"
+                                bodyXml.append("<w:tr>$trPr")
                                 row.forEach { cell ->
-                                    val shd = if (td.hasHeaderRow && rIdx == 0) "<w:shd w:fill=\"${template.tableHeaderBgHex.removePrefix("#")}\"/>" else ""
+                                    val shd = if (isHeader) "<w:shd w:fill=\"${template.tableHeaderBgHex.removePrefix("#")}\"/>" else ""
                                     bodyXml.append("<w:tc><w:tcPr>$shd</w:tcPr>")
                                     bodyXml.append(
                                         docxParagraph(
                                             cell,
                                             td.isRtl,
-                                            bold = td.hasHeaderRow && rIdx == 0,
+                                            bold = isHeader,
                                             sizeHalfPt = 21,
-                                            colorHex = if (td.hasHeaderRow && rIdx == 0) "FFFFFF" else template.bodyTextHex.removePrefix("#")
+                                            colorHex = if (isHeader) "FFFFFF" else template.bodyTextHex.removePrefix("#")
                                         )
                                     )
                                     bodyXml.append("</w:tc>")
@@ -714,6 +998,7 @@ object DocumentExporter {
                             bodyXml.append("</w:tbl>")
                         }
                     }
+                    BlockType.IMAGE -> Unit
                     BlockType.HEADING_1 -> bodyXml.append(docxParagraph(block.text, isRtl, bold = true, sizeHalfPt = 36, colorHex = template.primaryHex.removePrefix("#")))
                     BlockType.HEADING_2 -> bodyXml.append(docxParagraph(block.text, isRtl, bold = true, sizeHalfPt = 30, colorHex = template.primaryHex.removePrefix("#")))
                     BlockType.HEADING_3 -> bodyXml.append(docxParagraph(block.text, isRtl, bold = true, sizeHalfPt = 26, colorHex = template.accentHex.removePrefix("#")))
@@ -727,7 +1012,7 @@ object DocumentExporter {
                     else -> bodyXml.append(docxParagraph(block.text, isRtl, bold = block.style.isBold, sizeHalfPt = (block.style.fontSizeSp * 2).toInt().coerceIn(18, 34), colorHex = template.bodyTextHex.removePrefix("#")))
                 }
             }
-            if (pIdx < document.pages.lastIndex) {
+            if (!isReflow && pIdx < document.pages.lastIndex) {
                 bodyXml.append("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>")
             }
         }
@@ -783,7 +1068,9 @@ object DocumentExporter {
         .replace("'", "&apos;")
 
     private fun buildHtml(document: ProjectDocument, template: DesignTemplate, settings: ExportSettings): String {
+        val isReflow = document.reconstructionMode == ReconstructionMode.FULL_TEXT_REFLOW
         val dir = if (document.metadata.detectedLanguages.firstOrNull() == "ar") "rtl" else "ltr"
+        val pageRule = if (isReflow) "" else "page-break-after: always;"
         val sb = StringBuilder()
         sb.append(
             """<!DOCTYPE html>
@@ -795,12 +1082,14 @@ object DocumentExporter {
 <style>
   @page { size: ${settings.pageSize.label}; margin: ${template.marginPt.toInt()}pt; }
   body { font-family: "IBM Plex Sans Arabic", "Cairo", sans-serif; background: #f2efe9; color: ${template.bodyTextHex}; margin: 0; padding: 24px; line-height: 1.7; }
-  .page { max-width: 794px; margin: 0 auto 24px; background: ${template.pageBgHex}; padding: 42px; border-radius: 10px; box-shadow: 0 4px 24px rgba(0,0,0,0.06); page-break-after: always; }
-  h1 { color: ${template.primaryHex}; border-bottom: 2px solid ${template.accentHex}; padding-bottom: 8px; }
-  h2 { color: ${template.primaryHex}; margin-top: 24px; }
-  h3 { color: ${template.accentHex}; }
+  .page { max-width: 794px; margin: 0 auto 24px; background: ${template.pageBgHex}; padding: 42px; border-radius: 10px; box-shadow: 0 4px 24px rgba(0,0,0,0.06); $pageRule }
+  h1 { color: ${template.primaryHex}; border-bottom: 2px solid ${template.accentHex}; padding-bottom: 8px; break-after: avoid; }
+  h2 { color: ${template.primaryHex}; margin-top: 24px; break-after: avoid; }
+  h3 { color: ${template.accentHex}; break-after: avoid; }
   blockquote { background: #f6f0e6; border-inline-start: 4px solid ${template.accentHex}; margin: 16px 0; padding: 12px 18px; border-radius: 6px; }
   table { width: 100%; border-collapse: collapse; margin: 16px 0; }
+  thead { display: table-header-group; }
+  tr { break-inside: avoid; }
   th { background: ${template.tableHeaderBgHex}; color: #fff; padding: 10px; border: 1px solid ${template.tableBorderHex}; }
   td { padding: 9px; border: 1px solid ${template.tableBorderHex}; text-align: center; }
   .footnote { font-size: 0.85em; color: #5c6665; border-top: 1px solid ${template.tableBorderHex}; padding-top: 8px; margin-top: 24px; }
@@ -810,8 +1099,9 @@ object DocumentExporter {
 <body>
 """
         )
-        document.pages.forEach { page ->
-            sb.append("<section class=\"page\">\n")
+        if (isReflow) sb.append("<article class=\"page\">\n")
+        document.pages.sortedBy { it.pageIndex }.forEach { page ->
+            if (!isReflow) sb.append("<section class=\"page\">\n")
             page.blocks.sortedBy { it.readingOrder }.forEach { block ->
                 val bDir = when (block.style.direction) {
                     TextDirection.RTL -> "rtl"
@@ -819,6 +1109,7 @@ object DocumentExporter {
                     TextDirection.AUTO -> "auto"
                 }
                 when (block.type) {
+                    BlockType.IMAGE -> Unit
                     BlockType.HEADING_1 -> sb.append("<h1 dir=\"$bDir\">${xmlEscape(block.text)}</h1>\n")
                     BlockType.HEADING_2 -> sb.append("<h2 dir=\"$bDir\">${xmlEscape(block.text)}</h2>\n")
                     BlockType.HEADING_3 -> sb.append("<h3 dir=\"$bDir\">${xmlEscape(block.text)}</h3>\n")
@@ -838,11 +1129,24 @@ object DocumentExporter {
                         if (td != null && td.rows.isNotEmpty()) {
                             if (block.text.isNotBlank()) sb.append("<p><strong>${xmlEscape(block.text)}</strong></p>\n")
                             sb.append("<table dir=\"${if (td.isRtl) "rtl" else "ltr"}\">")
-                            td.rows.forEachIndexed { rIdx, row ->
-                                sb.append("<tr>")
-                                val tag = if (td.hasHeaderRow && rIdx == 0) "th" else "td"
-                                row.forEach { cell -> sb.append("<$tag>${xmlEscape(cell)}</$tag>") }
-                                sb.append("</tr>")
+                            if (td.hasHeaderRow && td.rows.isNotEmpty()) {
+                                sb.append("<thead><tr>")
+                                td.rows.first().forEach { cell -> sb.append("<th>${xmlEscape(cell)}</th>") }
+                                sb.append("</tr></thead><tbody>")
+                                td.rows.drop(1).forEach { row ->
+                                    sb.append("<tr>")
+                                    row.forEach { cell -> sb.append("<td>${xmlEscape(cell)}</td>") }
+                                    sb.append("</tr>")
+                                }
+                                sb.append("</tbody>")
+                            } else {
+                                sb.append("<tbody>")
+                                td.rows.forEach { row ->
+                                    sb.append("<tr>")
+                                    row.forEach { cell -> sb.append("<td>${xmlEscape(cell)}</td>") }
+                                    sb.append("</tr>")
+                                }
+                                sb.append("</tbody>")
                             }
                             sb.append("</table>\n")
                         }
@@ -851,8 +1155,9 @@ object DocumentExporter {
                     else -> sb.append("<p dir=\"$bDir\">${xmlEscape(block.text)}</p>\n")
                 }
             }
-            sb.append("</section>\n")
+            if (!isReflow) sb.append("</section>\n")
         }
+        if (isReflow) sb.append("</article>\n")
         sb.append("</body></html>")
         return sb.toString()
     }

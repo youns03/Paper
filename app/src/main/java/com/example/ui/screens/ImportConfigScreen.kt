@@ -48,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.i18n.AppStrings
+import com.example.domain.model.ExtractionMode
 import com.example.domain.model.ReconstructionMode
 import com.example.domain.model.TemplateCatalog
 import com.example.ui.components.AiPlaceholderNoticeBanner
@@ -177,7 +178,90 @@ fun ImportConfigScreen(
                     }
                 }
 
-                // 3 Reconstruction Modes
+                // Content Extraction Strategy (independent from Reconstruction Mode)
+                item {
+                    val extractionHeading = when (strings.language.code) {
+                        "fr" -> "Méthode d'extraction du contenu"
+                        "en" -> "Content Extraction Method"
+                        else -> "طريقة استخراج المحتوى"
+                    }
+                    SectionBlock(title = extractionHeading) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ExtractionMode.entries.forEach { eMode ->
+                                val selected = pending.extractionMode == eMode
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onUpdate { it.copy(extractionMode = eMode) } }
+                                        .testTag("extraction_mode_${eMode.name.lowercase()}"),
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (selected) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)
+                                    else MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(
+                                        width = if (selected) 1.5.dp else 1.dp,
+                                        color = if (selected) MaterialTheme.colorScheme.secondary
+                                        else MaterialTheme.colorScheme.outlineVariant
+                                    )
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        RadioButton(
+                                            selected = selected,
+                                            onClick = { onUpdate { it.copy(extractionMode = eMode) } }
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                strings.extractionModeName(eMode),
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                strings.extractionModeDesc(eMode),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (pending.extractionMode == ExtractionMode.DIGITAL_ONLY) {
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.Top
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.WarningAmber,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = when (strings.language.code) {
+                                                "fr" -> "Attention : si le PDF est scanné ou sans couche texte, l'OCR ne sera pas exécuté."
+                                                "en" -> "Warning: if the PDF is scanned or image-based, OCR will not run and missing pages will stop export."
+                                                else -> "تحذير: إذا كان الملف ممسوحاً ضوئياً أو يحتوي صوراً لنص، فلن يعمل OCR وستتوقف المعالجة عند الصفحات التي لا تحتوي نصاً رقمياً."
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Reconstruction Modes (Full Text Reflow highlighted as primary)
                 item {
                     SectionBlock(title = strings.reconstructionModeLabel) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -186,7 +270,8 @@ fun ImportConfigScreen(
                                 Surface(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable { onUpdate { it.copy(reconstructionMode = mode) } },
+                                        .clickable { onUpdate { it.copy(reconstructionMode = mode) } }
+                                        .testTag("reconstruction_mode_${mode.name.lowercase()}"),
                                     shape = RoundedCornerShape(14.dp),
                                     color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
                                     else MaterialTheme.colorScheme.surface,
@@ -205,9 +290,16 @@ fun ImportConfigScreen(
                                             onClick = { onUpdate { it.copy(reconstructionMode = mode) } }
                                         )
                                         Spacer(Modifier.width(6.dp))
-                                        Column(modifier = Modifier.weight(1f)) {
+                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                             Text(strings.reconstructionName(mode), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                                             Text(strings.reconstructionDesc(mode), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            if (mode == ReconstructionMode.FULL_TEXT_REFLOW && strings.language.code == "ar") {
+                                                Text(
+                                                    text = "• توزيع مرن دون فواصل صفحات قسرية من الأصل\n• نص رقمي قابل للنسخ والبحث + تكرار رأس الجدول تلقائياً",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
                                         }
                                     }
                                 }

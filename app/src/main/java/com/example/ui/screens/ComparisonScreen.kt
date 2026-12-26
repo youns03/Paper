@@ -55,6 +55,10 @@ import com.example.ui.theme.StudioErrorContainer
 import com.example.ui.theme.StudioSuccess
 import com.example.ui.theme.StudioSuccessContainer
 
+import androidx.compose.material3.OutlinedButton
+import com.example.domain.model.ExtractionMode
+import com.example.domain.model.VerificationStatus
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ComparisonScreen(
@@ -62,10 +66,11 @@ fun ComparisonScreen(
     document: ProjectDocument,
     activePageIndex: Int,
     onSelectPage: (Int) -> Unit,
+    onReprocessPage: (Int, ExtractionMode) -> Unit = { _, _ -> },
     onBack: () -> Unit
 ) {
     BackHandler { onBack() }
-    var viewTab by remember { mutableIntStateOf(0) } // 0 = Visual Side-by-Side, 1 = Text Diff
+    var viewTab by remember { mutableIntStateOf(0) } // 0 = Visual Side-by-Side, 1 = Extracted Text, 2 = Text Diff
     val page = document.pages.getOrNull(activePageIndex) ?: document.pages.firstOrNull()
     val template = remember(document.templateId) { TemplateCatalog.byId(document.templateId) }
 
@@ -95,9 +100,22 @@ fun ComparisonScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 item {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(selected = viewTab == 0, onClick = { viewTab = 0 }, label = { Text(strings.modeSideBySide) })
-                        FilterChip(selected = viewTab == 1, onClick = { viewTab = 1 }, label = { Text(strings.modeDiff) })
+                        FilterChip(
+                            selected = viewTab == 1,
+                            onClick = { viewTab = 1 },
+                            label = {
+                                Text(
+                                    when (strings.language.code) {
+                                        "fr" -> "Texte extrait"
+                                        "en" -> "Extracted Text"
+                                        else -> "النص المستخرج"
+                                    }
+                                )
+                            }
+                        )
+                        FilterChip(selected = viewTab == 2, onClick = { viewTab = 2 }, label = { Text(strings.modeDiff) })
                     }
                 }
 
@@ -171,6 +189,77 @@ fun ComparisonScreen(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
+                                }
+                            }
+                        }
+                    }
+                } else if (page != null && viewTab == 1) {
+                    item {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "مصدر الصفحة ${page.pageIndex + 1}: ${page.extractionSource.name}",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = "عدد العناصر: ${page.blocks.size} • متوسط الثقة: ${(page.averageConfidence * 100).toInt()}%",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                OutlinedButton(onClick = { onReprocessPage(page.pageIndex, ExtractionMode.HYBRID) }) {
+                                    Text("إعادة OCR")
+                                }
+                            }
+                        }
+                    }
+                    items(page.blocks.sortedBy { it.readingOrder }, key = { "raw_${it.id}" }) { block ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(
+                                1.dp,
+                                if (block.verificationStatus == VerificationStatus.NEEDS_REVIEW ||
+                                    block.verificationStatus == VerificationStatus.UNREADABLE
+                                ) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.outlineVariant
+                            )
+                        ) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(strings.blockTypeName(block.type), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                                    Text(
+                                        text = "${block.engineSource.ifBlank { "local" }} • ${block.verificationStatus.name}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Text(
+                                    text = block.rawOcrText.ifBlank { block.text }.ifBlank { "(عنصر غير نصي أو غير مقروء)" },
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                if (!block.alternativeText.isNullOrBlank()) {
+                                    Text(
+                                        text = "قراءة بديلة للمراجعة: ${block.alternativeText}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.secondary
+                                    )
                                 }
                             }
                         }

@@ -36,45 +36,52 @@ import kotlin.math.roundToInt
  */
 class OnDeviceDocumentAiRepository(
     context: Context,
-    val modelStorage: ModelStorageManager = ModelStorageManager(context.applicationContext)
+    val modelStorage: ModelStorageManager = ModelStorageManager(context.applicationContext),
+    private val enableExperimentalOnnx: Boolean = false
 ) : DocumentAiRepository {
 
     private val tesseractEngine = TesseractOcrEngine(modelStorage)
-    private val onnxEngine = OnnxPaddleOcrEngine(modelStorage)
+    private val onnxEngineDelegate = lazy { OnnxPaddleOcrEngine(modelStorage) }
+    private val onnxEngine: OnnxPaddleOcrEngine get() = onnxEngineDelegate.value
 
     override val isLiveAiConnected: Boolean
         get() = modelStorage.hasAnyTesseractModel() ||
-            modelStorage.hasOnnxArabicRecognition() ||
-            modelStorage.hasOnnxLatinRecognition()
+            (enableExperimentalOnnx && (modelStorage.hasOnnxArabicRecognition() || modelStorage.hasOnnxLatinRecognition()))
 
     override val statusNotice: String
         get() = when {
-            (modelStorage.hasOnnxArabicRecognition() || modelStorage.hasOnnxLatinRecognition()) &&
+            enableExperimentalOnnx &&
+                (modelStorage.hasOnnxArabicRecognition() || modelStorage.hasOnnxLatinRecognition()) &&
                 modelStorage.hasAnyTesseractModel() ->
-                "وضع العمل المحلي المزدوج جاهز (PP-OCRv5 ONNX + Tesseract) دون إنترنت."
-            modelStorage.hasOnnxArabicRecognition() || modelStorage.hasOnnxLatinRecognition() ->
-                "محرك PP-OCRv5 ONNX المحلي جاهز. يُنصح بتنزيل Tesseract كمحرك تحقق ثانٍ."
+                "وضع العمل المحلي المزدوج جاهز (Tesseract + ONNX تجريبي) دون إنترنت."
             modelStorage.hasAnyTesseractModel() ->
-                "محرك Tesseract المحلي جاهز دون إنترنت. استورد نماذج ONNX للمقارنة المزدوجة."
+                "محرك Tesseract المحلي جاهز للإنتاج دون إنترنت (العربية / الفرنسية / الإنجليزية)."
+            enableExperimentalOnnx && (modelStorage.hasOnnxArabicRecognition() || modelStorage.hasOnnxLatinRecognition()) ->
+                "تم تفعيل وضع ONNX التجريبي (التعرّف على السطور فقط)."
             else ->
-                "لا توجد نماذج OCR محلية مثبّتة بعد. نزّل نماذج Tesseract من الإعدادات للعمل دون إنترنت."
+                "لا توجد نماذج Tesseract محلية مثبّتة بعد. نزّل نماذج ara / fra / eng من الإعدادات للعمل دون إنترنت."
         }
 
     fun hasReadyEngineFor(languages: List<String>): Boolean =
-        onnxEngine.checkReadiness(languages) == OcrEngineReadiness.READY ||
-            tesseractEngine.checkReadiness(languages) == OcrEngineReadiness.READY
+        tesseractEngine.checkReadiness(languages) == OcrEngineReadiness.READY ||
+            (enableExperimentalOnnx && onnxEngine.checkReadiness(languages) == OcrEngineReadiness.READY)
 
     fun missingModelsExplanation(languages: List<String>): String =
         tesseractEngine.missingModelsMessage(languages)
-            ?: onnxEngine.missingModelsMessage(languages)
-            ?: "لا توجد نماذج OCR محلية متاحة."
+            ?: (if (enableExperimentalOnnx) onnxEngine.missingModelsMessage(languages) else null)
+            ?: "يلزم تثبيت نماذج Tesseract المحلية (ara / fra / eng) من الإعدادات."
 
     /**
      * Full multi-stage analysis of a single rendered page image on device.
+     *
+     * Cropped figures are saved under [figuresOutputDir] so full-page renders are never stored
+     * as [BlockType.IMAGE] content blocks.
      */
     fun analyzePageImage(
         imagePath: String,
         selectedLanguages: List<String>,
+        pageIndex: Int = -1,
+        figuresOutputDir: File? = null,
         imageQualityHint: ImageQualityMetrics? = null,
         onRegionProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): List<DocumentBlock> {
@@ -95,21 +102,34 @@ class OnDeviceDocumentAiRepository(
             regions.forEachIndexed { idx, region ->
                 onRegionProgress(idx + 1, regions.size)
                 val block = when (region.type) {
-                    BlockType.IMAGE -> DocumentBlock(
-                        type = BlockType.IMAGE,
-                        text = "",
-                        originalText = "",
-                        language = if (primaryIsRtl) "ar" else "en",
-                        confidence = 0.85f,
-                        readingOrder = region.readingOrder,
-                        boundingBox = region.box,
-                        style = BlockStyle(direction = region.direction),
-                        imagePath = imagePath,
-                        sourceNote = "on-device-layout",
-                        engineSource = "layout-analyzer",
-                        verificationStatus = VerificationStatus.HIGH_CONFIDENCE,
-                        imageQualityScore = pageQuality.qualityScore
-                    )
+                    BlockType.IMAGE -> {
+                        val croppedPath = saveCroppedFigure(
+                            source = bitmap,
+                            box = region.box,
+                            outputDir = figuresOutputDir,
+                            pageIndex = pageIndex,
+                            regionIndex = idx
+                        )
+                        // Never substitute the full page image path as a figure block.
+                        if (croppedPath == null) null else DocumentBlock(
+                            type = BlockType.IMAGE,
+                            text = "",
+                            originalText = "",
+                            language = if (primaryIsRtl) "ar" else "en",
+                            confidence = 0.85f,
+                            readingOrder = region.readingOrder,
+                            boundingBox = region.box,
+                            style = BlockStyle(direction = region.direction),
+                            imagePath = croppedPath,
+                            sourceNote = "on-device-layout-crop",
+                            engineSource = "layout-analyzer",
+                            verificationStatus = VerificationStatus.HIGH_CONFIDENCE,
+                            imageQualityScore = pageQuality.qualityScore,
+                            isCroppedFigure = true,
+                            isFullPageFallback = false,
+                            sourcePageIndex = pageIndex
+                        )
+                    }
                     BlockType.TABLE -> processTableRegion(
                         bitmap = bitmap,
                         region = region,
@@ -117,7 +137,7 @@ class OnDeviceDocumentAiRepository(
                         primary = primaryEngine,
                         secondary = secondaryEngine,
                         pageQuality = pageQuality
-                    )
+                    )?.copy(sourcePageIndex = pageIndex)
                     else -> processTextRegion(
                         bitmap = bitmap,
                         region = region,
@@ -125,13 +145,77 @@ class OnDeviceDocumentAiRepository(
                         primary = primaryEngine,
                         secondary = secondaryEngine,
                         pageQuality = pageQuality
-                    )
+                    )?.copy(sourcePageIndex = pageIndex)
                 }
                 if (block != null) blocks += block
             }
             return blocks.mapIndexed { order, b -> b.copy(readingOrder = order) }
         } finally {
             bitmap.recycle()
+        }
+    }
+
+    /**
+     * Retries OCR on a single bounding box inside a page without reprocessing the whole document.
+     */
+    fun reprocessRegion(
+        imagePath: String,
+        regionBox: BoundingBox,
+        blockType: BlockType,
+        selectedLanguages: List<String>,
+        pageIndex: Int
+    ): DocumentBlock? {
+        val file = File(imagePath)
+        if (!file.isFile || file.length() <= 0L) return null
+        val bitmap = BitmapFactory.decodeFile(file.absolutePath) ?: return null
+        try {
+            val (primaryEngine, secondaryEngine) = selectEngines(selectedLanguages)
+            if (primaryEngine == null) return null
+            val pageQuality = ImageEnhancer.assessQuality(bitmap)
+            val region = LayoutRegion(
+                id = "retry_p${pageIndex}_${System.currentTimeMillis()}",
+                type = blockType,
+                box = regionBox,
+                readingOrder = 0,
+                columnIndex = 0,
+                direction = if (selectedLanguages.any { it.startsWith("ar") }) TextDirection.RTL else TextDirection.LTR
+            )
+            return processTextRegion(
+                bitmap = bitmap,
+                region = region,
+                languages = selectedLanguages,
+                primary = primaryEngine,
+                secondary = secondaryEngine,
+                pageQuality = pageQuality
+            )?.copy(sourcePageIndex = pageIndex)
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private fun saveCroppedFigure(
+        source: Bitmap,
+        box: BoundingBox,
+        outputDir: File?,
+        pageIndex: Int,
+        regionIndex: Int
+    ): String? {
+        if (outputDir == null) return null
+        // Skip degenerate boxes that cover almost the entire page (likely a missed text page).
+        val areaFrac = (box.right - box.left).coerceAtLeast(0f) * (box.bottom - box.top).coerceAtLeast(0f)
+        if (areaFrac <= 0.005f || areaFrac >= 0.88f) return null
+        val crop = cropNormalized(source, box, insetPx = 2) ?: return null
+        return try {
+            outputDir.mkdirs()
+            val outFile = File(outputDir, "fig_p${pageIndex}_r${regionIndex}.jpg")
+            java.io.FileOutputStream(outFile).use { stream ->
+                crop.compress(Bitmap.CompressFormat.JPEG, 90, stream)
+            }
+            outFile.takeIf { it.isFile && it.length() > 0L }?.absolutePath
+        } catch (_: Exception) {
+            null
+        } finally {
+            if (crop !== source) crop.recycle()
         }
     }
 
@@ -323,12 +407,15 @@ class OnDeviceDocumentAiRepository(
     }
 
     private fun selectEngines(languages: List<String>): Pair<OnDeviceOcrEngine?, OnDeviceOcrEngine?> {
-        val onnxReady = onnxEngine.checkReadiness(languages) == OcrEngineReadiness.READY
         val tessReady = tesseractEngine.checkReadiness(languages) == OcrEngineReadiness.READY
+        val onnxReady = enableExperimentalOnnx &&
+            onnxEngine.checkReadiness(languages) == OcrEngineReadiness.READY
         return when {
-            onnxReady && tessReady -> onnxEngine to tesseractEngine
-            onnxReady -> onnxEngine to null
+            // Production default: Tesseract4Android is always primary until full ONNX det+layout+table
+            // integration is verified on real Arabic documents.
+            tessReady && onnxReady -> tesseractEngine to onnxEngine
             tessReady -> tesseractEngine to null
+            onnxReady -> onnxEngine to null
             else -> null to null
         }
     }
@@ -369,6 +456,8 @@ class OnDeviceDocumentAiRepository(
 
     fun close() {
         tesseractEngine.close()
-        onnxEngine.close()
+        if (onnxEngineDelegate.isInitialized()) {
+            onnxEngine.close()
+        }
     }
 }

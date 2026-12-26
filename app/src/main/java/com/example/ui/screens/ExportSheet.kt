@@ -181,6 +181,26 @@ fun ExportSheet(
                             style = MaterialTheme.typography.bodySmall,
                             color = StudioSuccess
                         )
+                        res.verification?.let { ver ->
+                            val covPct = (ver.coverageRatio * 100).toInt().coerceIn(0, 150)
+                            val verColor = if (ver.passed) StudioSuccess else MaterialTheme.colorScheme.error
+                            Text(
+                                text = if (ver.passed) {
+                                    "تم التحقق بعد التصدير: ${ver.outputPageCount} صفحة • تغطية النص القابل للبحث $covPct%"
+                                } else {
+                                    "تحذير تحقق بعد التصدير: تغطية النص $covPct%"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = verColor
+                            )
+                            ver.warnings.forEach { warn ->
+                                Text(
+                                    text = "• $warn",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
                                 onClick = { onSaveToDevice(res) },

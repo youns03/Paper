@@ -46,12 +46,16 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.i18n.AppStrings
+import com.example.data.ocr.ExtractionCompletenessValidator
+import com.example.domain.model.BlockType
 import com.example.domain.model.ProjectDocument
 import com.example.domain.model.StageId
 import com.example.domain.model.StageStatus
@@ -94,21 +98,19 @@ fun PipelineScreen(
     else document.stages.map { it.progress }.average().toFloat().coerceIn(0f, 1f)
 
     val latestErrorText = failedStage?.errorDetail ?: activeStage?.errorDetail
-    val classifiedError = latestErrorText?.takeIf { it.isNotBlank() }?.let(::classifyBackendError)
+    val classifiedError = latestErrorText?.takeIf { it.isNotBlank() }?.let(::classifyLocalError)
     val needsSettingsAction = (classifiedError?.requiresSettings == true) || !isLiveAiConnected
+    val completeness = remember(document.pages, document.reconstructionMode) {
+        if (document.pages.isEmpty()) null else ExtractionCompletenessValidator.analyze(document)
+    }
 
     val (connLabel, connIcon, connTint) = when {
-        !isOnline -> Triple("غير متصل بالشبكة", Icons.Outlined.CloudOff, MaterialTheme.colorScheme.error)
-        !isLiveAiConnected -> Triple("خادم Paper غير مضبوط", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.error)
-        classifiedError?.isDnsFailure == true ->
-            Triple("تعذّر تحليل عنوان خادم Paper (DNS)", Icons.Outlined.CloudOff, MaterialTheme.colorScheme.error)
-        waitingForRetry ->
-            Triple("في انتظار استقرار الاتصال بالخادم", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.primary)
-        hasFailed && classifiedError?.isTemporary == true ->
-            Triple("توقف مؤقت بالاتصال بالخادم", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.error)
+        !isLiveAiConnected -> Triple("نماذج Tesseract المحلية غير مثبّتة", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.secondary)
+        hasFailed && classifiedError?.requiresSettings == true ->
+            Triple("يتطلب تثبيت نموذج OCR محلي", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.error)
         hasFailed ->
-            Triple("يتطلب إجراءً في الإعدادات", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.error)
-        else -> Triple("متصل بخادم Paper الذاتي", Icons.Outlined.CloudDone, StudioSuccess)
+            Triple("توقفت المعالجة المحلية — يمكن المراجعة أو الاستئناف", Icons.Outlined.SyncProblem, MaterialTheme.colorScheme.error)
+        else -> Triple("معالجة محلية 100% داخل الهاتف (Tesseract)", Icons.Outlined.CloudDone, StudioSuccess)
     }
 
     Scaffold(
@@ -405,6 +407,91 @@ fun PipelineScreen(
                     }
                 }
 
+                if (completeness != null && (allDone || hasFailed || !isProcessing)) {
+                    item {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("pipeline_completeness_card"),
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (completeness.isReadyForFullReflow) {
+                                MaterialTheme.colorScheme.surface
+                            } else {
+                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (completeness.isReadyForFullReflow) StudioSuccess else MaterialTheme.colorScheme.error
+                            )
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "ملخص اكتمال الاستخراج",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (completeness.isReadyForFullReflow) StudioSuccess else MaterialTheme.colorScheme.error
+                                )
+                                Text(
+                                    text = "الصفحات: ${completeness.totalSourcePages} • رقمي: ${completeness.digitalPages} • " +
+                                        "OCR: ${completeness.ocrPages} • هجين: ${completeness.hybridPages} • " +
+                                        "فارغ مؤكد: ${completeness.confirmedBlankPages}",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Text(
+                                    text = "الكلمات: ${completeness.totalWords} • الأحرف: ${completeness.totalCharacters} • " +
+                                        "جداول: ${completeness.tableCount} (${completeness.tableCellCount} خلية) • " +
+                                        "أشكال مقصوصة: ${completeness.croppedFigureCount}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (completeness.reviewNeededBlocks > 0 || completeness.unreadableBlocks > 0) {
+                                    Text(
+                                        text = "مناطق تحتاج مراجعة: ${completeness.reviewNeededBlocks} • غير مقروءة: ${completeness.unreadableBlocks}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.secondary
+                                    )
+                                }
+                                if (completeness.blockingReasons.isNotEmpty()) {
+                                    completeness.blockingReasons.forEach { reason ->
+                                        Text(
+                                            text = "• $reason",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
+                                val preview = remember(document.pages) {
+                                    document.pages.asSequence()
+                                        .flatMap { it.blocks.asSequence() }
+                                        .filter { it.type != BlockType.IMAGE && it.text.isNotBlank() }
+                                        .map { it.text.trim() }
+                                        .take(3)
+                                        .joinToString("\n")
+                                        .take(260)
+                                }
+                                if (preview.isNotBlank()) {
+                                    Surface(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                    ) {
+                                        Text(
+                                            text = preview,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 4,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(10.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (firstPage?.originalImagePath != null && firstPage.enhancedImagePath != null) {
                     item {
                         Text(
@@ -462,60 +549,25 @@ fun PipelineScreen(
     }
 }
 
-private data class BackendErrorSummary(
+private data class LocalErrorSummary(
     val userMessageAr: String,
     val isTemporary: Boolean,
-    val requiresSettings: Boolean,
-    val isDnsFailure: Boolean
+    val requiresSettings: Boolean
 )
 
-private fun classifyBackendError(raw: String): BackendErrorSummary {
+private fun classifyLocalError(raw: String): LocalErrorSummary {
     val normalized = raw.lowercase()
     val requiresSettings = listOf(
-        "عنوان خادم paper",
-        "عنوان https",
-        "عنوان الخادم غير صالح",
-        "رمز الوصول",
-        "paper_api_token",
-        "http 401",
-        "http 403",
-        "unauthorized",
-        "authentication required",
+        "يلزم تثبيت نماذج",
         "محرك ocr غير جاهز",
         "no ocr engine is available",
-        "غير مضاف"
+        "tessdata"
     ).any { normalized.contains(it) }
 
-    val isDnsFailure = listOf(
-        "unable to resolve host",
-        "no address associated with hostname",
-        "unknownhost"
-    ).any { normalized.contains(it) }
-
-    val isTemporary = !requiresSettings && (isDnsFailure || listOf(
-        "connectexception",
-        "sockettimeout",
-        "socketexception",
-        "timed out",
-        "connection reset",
-        "connection shutdown",
-        "network is unreachable",
-        "no route to host",
-        "http 429",
-        "http 500",
-        "http 502",
-        "http 503",
-        "http 504",
-        "تعذّر الاتصال بخادم paper",
-        "توقف الاتصال بخادم paper",
-        "انتهت مهلة"
-    ).any { normalized.contains(it) })
-
-    return BackendErrorSummary(
+    return LocalErrorSummary(
         userMessageAr = raw,
-        isTemporary = isTemporary,
-        requiresSettings = requiresSettings,
-        isDnsFailure = isDnsFailure
+        isTemporary = false,
+        requiresSettings = requiresSettings
     )
 }
 

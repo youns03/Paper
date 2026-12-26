@@ -58,4 +58,18 @@ class PdfDigitalTextExtractorTest {
             )
         )
     }
+
+    @Test
+    fun shortTitleIsDetectedByHasAnySelectableText() {
+        assertTrue(
+            PdfDigitalTextExtractor.hasAnySelectableText(
+                listOf(DocumentBlock(text = "فصل 1", originalText = "فصل 1"))
+            )
+        )
+        assertFalse(
+            PdfDigitalTextExtractor.hasAnySelectableText(
+                listOf(DocumentBlock(text = "   ", originalText = "   "))
+            )
+        )
+    }
 }

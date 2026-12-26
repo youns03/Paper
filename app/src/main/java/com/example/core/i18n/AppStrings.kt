@@ -3,6 +3,7 @@ package com.example.core.i18n
 import com.example.domain.model.AppLanguage
 import com.example.domain.model.BlockType
 import com.example.domain.model.ExportFormat
+import com.example.domain.model.ExtractionMode
 import com.example.domain.model.PageType
 import com.example.domain.model.ReconstructionMode
 import com.example.domain.model.RewriteMode
@@ -151,18 +152,69 @@ data class AppStrings(
         }
     }
 
+    fun extractionModeName(mode: ExtractionMode): String = when (language) {
+        AppLanguage.AR -> when (mode) {
+            ExtractionMode.AUTO_SMART -> "تلقائي ذكي"
+            ExtractionMode.DIGITAL_ONLY -> "النص الرقمي فقط"
+            ExtractionMode.OCR_SCANNED -> "OCR للصفحات المصوّرة"
+            ExtractionMode.HYBRID -> "استخراج هجين (رقمي + OCR)"
+            ExtractionMode.FULL_PAGE_OCR -> "إعادة قراءة بصرية كاملة"
+        }
+        AppLanguage.FR -> when (mode) {
+            ExtractionMode.AUTO_SMART -> "Auto intelligent"
+            ExtractionMode.DIGITAL_ONLY -> "Texte numérique seul"
+            ExtractionMode.OCR_SCANNED -> "OCR des pages scannées"
+            ExtractionMode.HYBRID -> "Hybride (numérique + OCR)"
+            ExtractionMode.FULL_PAGE_OCR -> "OCR visuel complet"
+        }
+        AppLanguage.EN -> when (mode) {
+            ExtractionMode.AUTO_SMART -> "Smart Auto"
+            ExtractionMode.DIGITAL_ONLY -> "Digital Text Only"
+            ExtractionMode.OCR_SCANNED -> "OCR for Scanned Pages"
+            ExtractionMode.HYBRID -> "Hybrid (Digital + OCR)"
+            ExtractionMode.FULL_PAGE_OCR -> "Full-Page Visual OCR"
+        }
+    }
+
+    fun extractionModeDesc(mode: ExtractionMode): String = when (language) {
+        AppLanguage.AR -> when (mode) {
+            ExtractionMode.AUTO_SMART -> "يقرأ النص الرقمي مباشرةً ويشغّل OCR المحلي على الصفحات أو المناطق المصوّرة فقط"
+            ExtractionMode.DIGITAL_ONLY -> "سريع جداً لملفات PDF الرقمية الأصلية دون تشغيل OCR (يحذّرك إذا كان الملف مصوّراً)"
+            ExtractionMode.OCR_SCANNED -> "يعالج الصفحات المصوّرة والصور باستخدام Tesseract المحلي (ara / fra / eng)"
+            ExtractionMode.HYBRID -> "يدمج النص الرقمي مع OCR للمناطق غير الرقمية مع إزالة التكرار حسب الإحداثيات"
+            ExtractionMode.FULL_PAGE_OCR -> "يعيد قراءة كل صفحة بصرياً ويقارن النتيجة بالنص الرقمي الأصلي دون حذف أي منهما"
+        }
+        AppLanguage.FR -> when (mode) {
+            ExtractionMode.AUTO_SMART -> "Extrait le texte numérique natif et lance l'OCR local uniquement sur les zones scannées"
+            ExtractionMode.DIGITAL_ONLY -> "Très rapide pour les PDF numériques natifs sans OCR"
+            ExtractionMode.OCR_SCANNED -> "Traite les pages scannées via Tesseract local (ara / fra / eng)"
+            ExtractionMode.HYBRID -> "Fusionne texte numérique et OCR avec déduplication spatiale"
+            ExtractionMode.FULL_PAGE_OCR -> "Relit chaque page visuellement et compare avec la couche texte native"
+        }
+        AppLanguage.EN -> when (mode) {
+            ExtractionMode.AUTO_SMART -> "Reads native PDF text directly and runs local OCR only on scanned pages or regions"
+            ExtractionMode.DIGITAL_ONLY -> "Fastest for native digital PDFs with no OCR (warns if file is scanned)"
+            ExtractionMode.OCR_SCANNED -> "Processes scanned pages and images with local Tesseract (ara / fra / eng)"
+            ExtractionMode.HYBRID -> "Merges native digital text with OCR using bounding-box deduplication"
+            ExtractionMode.FULL_PAGE_OCR -> "Re-reads every page visually and compares against the native digital layer"
+        }
+    }
+
     fun reconstructionName(mode: ReconstructionMode): String = when (language) {
         AppLanguage.AR -> when (mode) {
+            ReconstructionMode.FULL_TEXT_REFLOW -> "الاستخراج الكامل وإعادة تدفّق النص"
             ReconstructionMode.FULL_REDESIGN -> "إعادة التصميم الكاملة"
             ReconstructionMode.PRESERVE_ORIGINAL -> "المحافظة على التصميم الأصلي"
             ReconstructionMode.HYBRID_MODERN -> "التصميم الهجين"
         }
         AppLanguage.FR -> when (mode) {
+            ReconstructionMode.FULL_TEXT_REFLOW -> "Extraction complète & reflow"
             ReconstructionMode.FULL_REDESIGN -> "Refonte complète"
             ReconstructionMode.PRESERVE_ORIGINAL -> "Conserver l'original"
             ReconstructionMode.HYBRID_MODERN -> "Design hybride"
         }
         AppLanguage.EN -> when (mode) {
+            ReconstructionMode.FULL_TEXT_REFLOW -> "Full Text Extraction & Reflow"
             ReconstructionMode.FULL_REDESIGN -> "Full Redesign"
             ReconstructionMode.PRESERVE_ORIGINAL -> "Preserve Original"
             ReconstructionMode.HYBRID_MODERN -> "Hybrid Modern"
@@ -171,16 +223,19 @@ data class AppStrings(
 
     fun reconstructionDesc(mode: ReconstructionMode): String = when (language) {
         AppLanguage.AR -> when (mode) {
+            ReconstructionMode.FULL_TEXT_REFLOW -> "يستخرج كامل النص ويعيد توزيعه بمرونة في صفحات جديدة مستقلة عن تقسيم الملف الأصلي، بنص قابل للنسخ والبحث وتصميم احترافي."
             ReconstructionMode.FULL_REDESIGN -> "تنظيم جديد بالكامل بقالب حديث مع الحفاظ التام على المحتوى والمعلومات"
             ReconstructionMode.PRESERVE_ORIGINAL -> "إبقاء توزيع العناصر قريباً من الأصل مع تحويل النصوص لعناصر رقمية"
             ReconstructionMode.HYBRID_MODERN -> "احترام الهوية العامة مع تطوير الخطوط والجداول والمسافات والألوان"
         }
         AppLanguage.FR -> when (mode) {
+            ReconstructionMode.FULL_TEXT_REFLOW -> "Extrait tout le texte et le redistribue en continu sur de nouvelles pages sans sauts forcés."
             ReconstructionMode.FULL_REDESIGN -> "Nouvelle mise en page moderne en conservant tout le contenu"
             ReconstructionMode.PRESERVE_ORIGINAL -> "Structure proche de l'original avec texte numérique éditable"
             ReconstructionMode.HYBRID_MODERN -> "Équilibre entre identité d'origine et typographie moderne"
         }
         AppLanguage.EN -> when (mode) {
+            ReconstructionMode.FULL_TEXT_REFLOW -> "Extracts all text and flows it dynamically across new pages independent of source breaks, keeping real searchable text."
             ReconstructionMode.FULL_REDESIGN -> "Fresh editorial layout keeping all original facts intact"
             ReconstructionMode.PRESERVE_ORIGINAL -> "Keeps page layout close to source with digital editable blocks"
             ReconstructionMode.HYBRID_MODERN -> "Preserves structure while upgrading fonts, tables, and spacing"
@@ -341,14 +396,14 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         navTemplates = "القوالب",
         navSettings = "الإعدادات",
         heroTitle = "مكتبة المستندات",
-        heroSubtitle = "استيراد ملفات PDF والصور، استخراج النصوص الرقمية محليًا، والتعرف الضوئي وتحليل التخطيط عبر خادم Paper ذاتي الاستضافة.",
+        heroSubtitle = "استيراد ملفات PDF والصور، استخراج النصوص الرقمية محليًا، والتعرف الضوئي عبر Tesseract داخل الهاتف دون إنترنت.",
         importPdf = "استيراد ملف PDF",
         importImages = "استيراد صور",
         trySampleArabic = "تجربة نموذج عربي",
         recentDocuments = "المستندات الأخيرة",
         activeProcessing = "قيد المعالجة",
         noProjectsTitle = "لا توجد مستندات بعد",
-        noProjectsBody = "استورد ملف PDF أو صورًا لبدء مشروع جديد. تُستخرج طبقة النص الرقمي محليًا، ويعالج خادم Paper الذاتي الصفحات المصوّرة والجداول.",
+        noProjectsBody = "استورد ملف PDF أو صورًا لبدء مشروع جديد. تتم جميع عمليات الاستخراج وOCR وإعادة البناء محليًا داخل هاتفك دون خادم خارجي.",
         statProjects = "المشاريع",
         statPages = "الصفحات",
         statBlocks = "العناصر",
@@ -399,8 +454,8 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         addCol = "إضافة عمود",
         removeRow = "حذف صف",
         removeCol = "حذف عمود",
-        aiNoticeTitle = "خادم Paper الذاتي غير مضاف",
-        aiNoticeBody = "يعمل التطبيق بشكل مستقل عبر خادم Paper ذاتي الاستضافة (PaddleOCR / Tesseract). أضف عنوان الخادم ورمز الوصول في الإعدادات لمعالجة الصفحات المصوّرة والجداول؛ وتُستخرج النصوص الرقمية محليًا مباشرةً.",
+        aiNoticeTitle = "نماذج OCR المحلية غير مثبّتة",
+        aiNoticeBody = "يعمل التطبيق محليًا بالكامل دون خادم أو إنترنت بعد تثبيت النماذج. نزّل نماذج Tesseract (العربية والفرنسية والإنجليزية) من الإعدادات لمعالجة الصفحات المصوّرة؛ وتُستخرج النصوص الرقمية مباشرةً دون نماذج.",
         generateSuggestion = "توليد صياغة مقترحة",
         acceptChange = "اعتماد التعديل",
         rejectChange = "رفض",
@@ -436,7 +491,7 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         themeDark = "داكن",
         techAuditTitle = "سجل التقنيات والتراخيص",
         privacyTitle = "الخصوصية والأمان المحلي",
-        privacyBody = "تُحفظ ملفات PDF الأصلية ومشاريعك وإصداراتك محلياً على جهازك. يُشفَّر رمز الوصول لخادم Paper باستخدام Android Keystore، لكن التشفير المحلي لا يضمن حماية مطلقة على الأجهزة المخترقة أو ذات صلاحيات الروت.",
+        privacyBody = "تُحفظ ملفات PDF الأصلية ومشاريعك وإصداراتك ونماذج OCR محلياً بالكامل على جهازك، ولا تُرسل مستنداتك إلى أي خادم خارجي.",
         rename = "إعادة تسمية",
         duplicate = "نسخ المشروع",
         delete = "حذف",
@@ -454,14 +509,14 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         navTemplates = "Modèles",
         navSettings = "Paramètres",
         heroTitle = "Bibliothèque de documents",
-        heroSubtitle = "Import PDF et images, extraction numérique locale et OCR auto-hébergé via votre serveur Paper indépendant.",
+        heroSubtitle = "Import PDF et images, extraction numérique locale et OCR Tesseract hors-ligne sur votre appareil.",
         importPdf = "Importer un PDF",
         importImages = "Importer images",
         trySampleArabic = "Modèle arabe",
         recentDocuments = "Documents récents",
         activeProcessing = "En cours",
         noProjectsTitle = "Aucun document pour l'instant",
-        noProjectsBody = "Importez un PDF ou des images pour créer un projet. Le texte numérique est extrait localement; le serveur Paper auto-hébergé traite les pages scannées et les tableaux.",
+        noProjectsBody = "Importez un PDF ou des images pour commencer. Toutes les opérations d'extraction, OCR et reconstruction s'exécutent localement sur l'appareil.",
         statProjects = "Projets",
         statPages = "Pages",
         statBlocks = "Blocs",
@@ -512,8 +567,8 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         addCol = "Ajouter col.",
         removeRow = "Suppr. ligne",
         removeCol = "Suppr. col.",
-        aiNoticeTitle = "Serveur Paper auto-hébergé non configuré",
-        aiNoticeBody = "L'application fonctionne de manière autonome avec votre serveur Paper auto-hébergé (PaddleOCR / Tesseract). Configurez l'URL et le jeton d'accès dans Paramètres pour l'OCR des pages scannées; le texte numérique est extrait localement.",
+        aiNoticeTitle = "Modèles OCR locaux non installés",
+        aiNoticeBody = "L'application fonctionne hors-ligne sur l'appareil. Téléchargez les modèles Tesseract (ara / fra / eng) dans Paramètres pour traiter les pages scannées; le texte numérique s'extrait directement.",
         generateSuggestion = "Générer une suggestion",
         acceptChange = "Accepter",
         rejectChange = "Rejeter",
@@ -549,7 +604,7 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         themeDark = "Sombre",
         techAuditTitle = "Audit des technologies & licences",
         privacyTitle = "Confidentialité locale",
-        privacyBody = "Vos fichiers PDF et projets restent stockés localement. Le jeton d'accès au serveur Paper est chiffré via Android Keystore, sans garantie absolue sur un appareil rooté ou compromis.",
+        privacyBody = "Vos fichiers PDF, projets, versions et modèles OCR restent stockés localement sur votre appareil sans envoi vers un serveur externe.",
         rename = "Renommer",
         duplicate = "Dupliquer",
         delete = "Supprimer",
@@ -567,14 +622,14 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         navTemplates = "Templates",
         navSettings = "Settings",
         heroTitle = "Document Library",
-        heroSubtitle = "Import PDFs and images, extract digital text locally, and run self-hosted OCR and layout analysis via your Paper server.",
+        heroSubtitle = "Import PDFs and images, extract native digital text locally, and run offline Tesseract OCR directly on your device.",
         importPdf = "Import PDF",
         importImages = "Import Images",
         trySampleArabic = "Arabic sample",
         recentDocuments = "Recent Documents",
         activeProcessing = "Processing",
         noProjectsTitle = "No documents yet",
-        noProjectsBody = "Import a PDF or images to start. Digital text layers extract locally; your self-hosted Paper backend processes scanned pages and tables.",
+        noProjectsBody = "Import a PDF or images to start. Extraction, OCR, and document reconstruction run 100% locally on your device with no external server.",
         statProjects = "Projects",
         statPages = "Pages",
         statBlocks = "Blocks",
@@ -625,8 +680,8 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         addCol = "Add Column",
         removeRow = "Remove Row",
         removeCol = "Remove Col",
-        aiNoticeTitle = "Self-hosted Paper server not configured",
-        aiNoticeBody = "This app runs independently with your self-hosted Paper backend (PaddleOCR / Tesseract). Add the server URL and access token in Settings to process scanned pages and tables; digital text extracts locally.",
+        aiNoticeTitle = "Local OCR models not installed",
+        aiNoticeBody = "This app runs completely offline on-device. Download Tesseract models (ara / fra / eng) in Settings to process scanned pages; native digital PDF text extracts immediately without models.",
         generateSuggestion = "Generate Suggestion",
         acceptChange = "Accept Change",
         rejectChange = "Reject",
@@ -662,7 +717,7 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         themeDark = "Dark",
         techAuditTitle = "Technology & License Audit",
         privacyTitle = "Local-First Privacy",
-        privacyBody = "Original PDFs, extracted pages, and versions stay on-device. Your Paper backend access token is encrypted with Android Keystore, though local encryption cannot guarantee absolute protection on a rooted or compromised device.",
+        privacyBody = "Original PDFs, extracted pages, versions, and OCR models stay locally on your device. No document data is uploaded to any external server.",
         rename = "Rename",
         duplicate = "Duplicate",
         delete = "Delete",

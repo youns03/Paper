@@ -83,7 +83,10 @@ class OnnxPaddleOcrEngine(
 
         val (recSpec, dictSpec, isArabicModel) = modelSpec
         return runCatching {
-            val ortEnv = env ?: OrtEnvironment.getEnvironment().also { env = it }
+            val ortEnv = env ?: OrtEnvironment.getEnvironment().also {
+                runCatching { it.setTelemetry(false) }
+                env = it
+            }
             val session = getOrCreateRecSession(ortEnv, recSpec, isArabicModel)
             val dict = getOrLoadDict(dictSpec, isArabicModel)
 

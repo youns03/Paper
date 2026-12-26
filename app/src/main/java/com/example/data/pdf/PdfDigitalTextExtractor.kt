@@ -60,6 +60,13 @@ object PdfDigitalTextExtractor {
     }
 
     /**
+     * True when the PDF contains at least one non-whitespace native character.
+     * Used in DIGITAL_ONLY and HYBRID modes so short headings, titles, or page values are never dropped.
+     */
+    internal fun hasAnySelectableText(blocks: List<DocumentBlock>): Boolean =
+        blocks.any { block -> block.text.any { !it.isWhitespace() } }
+
+    /**
      * The bitmap classifier samples roughly 32k pixels per page. A zero/near-zero ink ratio is
      * treated as blank only when the selectable PDF text layer also has no meaningful text.
      * Keep this threshold very low so faint scans are sent to image OCR rather than discarded.

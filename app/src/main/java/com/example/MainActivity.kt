@@ -317,6 +317,7 @@ private fun WaraqStudioApp(
                                 document = doc,
                                 activePageIndex = activePageIndex,
                                 onSelectPage = vm::setActivePage,
+                                onReprocessPage = vm::reprocessSinglePage,
                                 onBack = { vm.navigateBack() }
                             )
                         }
