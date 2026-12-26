@@ -129,6 +129,7 @@ object DocumentExporter {
         outFile: File
     ): Int {
         val pdf = PdfDocument()
+        try {
         val baseShort = minOf(settings.pageSize.widthPt, settings.pageSize.heightPt)
         val baseLong = maxOf(settings.pageSize.widthPt, settings.pageSize.heightPt)
         val margin = 18f
@@ -337,7 +338,9 @@ object DocumentExporter {
         }
 
         FileOutputStream(outFile).use { pdf.writeTo(it) }
-        pdf.close()
+        } finally {
+            pdf.close()
+        }
         return document.pages.size.coerceAtLeast(1)
     }
 
@@ -354,6 +357,7 @@ object DocumentExporter {
             return exportPositionedPdf(context, document, template, settings, outFile)
         }
         val pdf = PdfDocument()
+        try {
         val pageW = settings.pageSize.widthPt
         val pageH = settings.pageSize.heightPt
         val margin = template.marginPt
@@ -648,7 +652,9 @@ object DocumentExporter {
         paintFooter(canvas, pageNumber)
         pdf.finishPage(currentPage)
         FileOutputStream(outFile).use { pdf.writeTo(it) }
-        pdf.close()
+        } finally {
+            pdf.close()
+        }
         return pageNumber
     }
 
