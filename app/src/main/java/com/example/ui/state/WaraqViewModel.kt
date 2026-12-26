@@ -15,8 +15,6 @@ import androidx.work.workDataOf
 import com.example.core.prefs.UserPreferencesRepository
 import com.example.core.prefs.UserPrefs
 import com.example.data.ai.AndroidNetworkMonitor
-import com.example.data.ai.BackendConnectionResult
-import com.example.data.ai.BackendDocumentAiRepository
 import com.example.data.ocr.OnDeviceDocumentAiRepository
 import com.example.data.local.AppDatabase
 import com.example.data.ocr.InstalledModelState
@@ -91,17 +89,8 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     private val networkMonitor = AndroidNetworkMonitor(application)
     val isOnline: StateFlow<Boolean> = networkMonitor.isOnline
 
-    @Volatile
-    private var currentBackendBaseUrl: String = ""
-    @Volatile
-    private var currentBackendApiToken: String = ""
-
     val modelStorage = ModelStorageManager(application)
     private val onDeviceAiRepo = OnDeviceDocumentAiRepository(application, modelStorage)
-    private val backendAiRepo = BackendDocumentAiRepository(
-        baseUrlProvider = { currentBackendBaseUrl },
-        apiTokenProvider = { currentBackendApiToken }
-    )
     private val repo = ProjectRepository(application, db.projectDao(), onDeviceAiRepo)
 
     val isLiveAiConnected: Boolean
@@ -126,12 +115,6 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
     val storageUsageBytes: StateFlow<Long> = _storageUsageBytes.asStateFlow()
 
     init {
-        viewModelScope.launch {
-            prefsRepo.prefsFlow.collect { prefs ->
-                currentBackendBaseUrl = prefs.backendBaseUrl
-                currentBackendApiToken = prefs.backendApiToken
-            }
-        }
         refreshModelStatuses()
         refreshStorageUsage()
         attachActiveBackgroundWork()
@@ -307,23 +290,6 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { prefsRepo.setDefaultTemplate(templateId) }
     }
 
-    suspend fun setBackendBaseUrl(rawUrl: String): Boolean {
-        val saved = prefsRepo.setBackendBaseUrl(rawUrl)
-        if (saved) currentBackendBaseUrl = rawUrl.trim()
-        return saved
-    }
-
-    suspend fun setBackendApiToken(rawToken: String): Boolean {
-        val saved = prefsRepo.setBackendApiToken(rawToken)
-        if (saved) currentBackendApiToken = rawToken.trim()
-        return saved
-    }
-
-    suspend fun testBackendConnection(
-        candidateBaseUrl: String,
-        candidateToken: String? = null
-    ): BackendConnectionResult = backendAiRepo.testConnection(candidateBaseUrl, candidateToken)
-
     fun refreshStorageUsage() {
         viewModelScope.launch {
             _storageUsageBytes.value = runCatching { repo.getStorageUsageBytes() }.getOrDefault(0L)
@@ -403,10 +369,6 @@ class WaraqViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            // Wait for DataStore's first emission to avoid a false unconfigured state.
-            val latestPrefs = prefsRepo.prefsFlow.first()
-            currentBackendBaseUrl = latestPrefs.backendBaseUrl
-            currentBackendApiToken = latestPrefs.backendApiToken
             _bannerMessage.value = null
             val initialDoc = ProjectDocument(
                 id = pending.projectId,
