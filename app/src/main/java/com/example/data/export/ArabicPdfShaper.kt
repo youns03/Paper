@@ -1,16 +1,13 @@
 package com.example.data.export
 
-import android.icu.text.ArabicShaping
+import com.ibm.icu.text.ArabicShaping
 import java.text.Bidi
 import java.text.BreakIterator
 import java.util.Locale
 
 /**
- * Converts logical Unicode Arabic text into the visual glyph order required by the
- * low-level PDF text operators, while keeping ActualText in logical order for search/copy.
- *
- * This class deliberately performs presentation-form shaping and BiDi run ordering only
- * for visual drawing. Callers must retain the original logical string for PDF ActualText.
+ * Creates presentation forms for PDF glyph drawing and applies BiDi visual run ordering.
+ * Callers must keep the original logical Unicode string for PDF /ActualText.
  */
 internal object ArabicPdfShaper {
 
@@ -25,14 +22,7 @@ internal object ArabicPdfShaper {
                 Character.UnicodeScript.of(cp) == Character.UnicodeScript.ARABIC
         }.count().toInt()
 
-    /**
-     * Shapes Arabic joining forms, then reorders BiDi runs into visual order.
-     * LTR runs (Latin words and numbers) retain their internal order.
-     */
-    fun shapeForPdfVisual(
-        logicalText: String,
-        baseRtl: Boolean = containsArabic(logicalText)
-    ): String {
+    fun shapeForPdfVisual(logicalText: String, baseRtl: Boolean = containsArabic(logicalText)): String {
         if (logicalText.isEmpty() || !containsArabic(logicalText)) return logicalText
 
         val shaped = runCatching {
@@ -48,30 +38,26 @@ internal object ArabicPdfShaper {
             return if (baseRtl) reverseGraphemeClusters(shaped) else shaped
         }
 
-        data class VisualRun(val start: Int, val limit: Int, val level: Byte)
-
         val levels = ByteArray(runCount)
-        val runs: Array<Any?> = Array(runCount) { index ->
-            val level = bidi.getRunLevel(index)
+        val runs = arrayOfNulls<VisualRun>(runCount)
+        for (index in 0 until runCount) {
+            val level = bidi.getRunLevel(index).toByte()
             levels[index] = level
-            VisualRun(bidi.getRunStart(index), bidi.getRunLimit(index), level)
+            runs[index] = VisualRun(bidi.getRunStart(index), bidi.getRunLimit(index), level)
         }
         Bidi.reorderVisually(levels, 0, runs, 0, runCount)
 
         return buildString(shaped.length) {
             for (item in runs) {
-                val run = item as VisualRun
+                val run = requireNotNull(item)
                 val segment = shaped.substring(run.start, run.limit)
-                append(if ((run.level.toInt() and 1) == 1) {
-                    reverseGraphemeClusters(segment)
-                } else {
-                    segment
-                })
+                append(if ((run.level.toInt() and 1) == 1) reverseGraphemeClusters(segment) else segment)
             }
         }
     }
 
-    /** Reverse grapheme clusters rather than UTF-16 code units, preserving combining marks. */
+    private data class VisualRun(val start: Int, val limit: Int, val level: Byte)
+
     private fun reverseGraphemeClusters(text: String): String {
         val iterator = BreakIterator.getCharacterInstance(Locale.ROOT)
         iterator.setText(text)
@@ -83,6 +69,6 @@ internal object ArabicPdfShaper {
             start = end
             end = iterator.next()
         }
-        return clusters.asReversed().joinToString(separator = "")
+        return clusters.asReversed().joinToString("")
     }
 }
